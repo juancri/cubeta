@@ -3,9 +3,10 @@
 //! clients.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use aws_sdk_s3::Client;
@@ -17,6 +18,57 @@ type FinishedHandler = Box<dyn Fn(&Target)>;
 
 /// How many operations run at the same time.
 const MAX_RUNNING: usize = 2;
+
+/// How far back the transfer speed looks. Long enough to smooth over
+/// multipart uploads, which report a whole part at a time.
+const SPEED_WINDOW: Duration = Duration::from_secs(10);
+/// How long a transfer runs before its speed and time left are shown.
+const SPEED_WARMUP: Duration = Duration::from_secs(1);
+
+/// Recent progress readings of a running operation, to tell its speed.
+#[derive(Default)]
+struct SpeedMeter {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl SpeedMeter {
+    fn reset(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Records how much is done now and returns units per second, once
+    /// there is enough to go by.
+    fn sample(&mut self, done: u64) -> Option<f64> {
+        let now = Instant::now();
+        self.samples.push_back((now, done));
+        // Old readings go, but never the last one before progress was made,
+        // so a slow part upload slows the speed down rather than zeroing it.
+        while self.samples.len() > 2
+            && now.duration_since(self.samples[1].0) >= SPEED_WINDOW
+            && self.samples[1].1 < done
+        {
+            self.samples.pop_front();
+        }
+        let (start, start_done) = *self.samples.front()?;
+        let elapsed = now.duration_since(start);
+        if elapsed < SPEED_WARMUP {
+            return None;
+        }
+        Some(done.saturating_sub(start_done) as f64 / elapsed.as_secs_f64())
+    }
+}
+
+/// "45 s", "3:05" or "1:02:09".
+fn format_duration(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else if m > 0 {
+        format!("{m}:{s:02}")
+    } else {
+        format!("{s} s")
+    }
+}
 
 #[derive(Clone)]
 pub enum Operation {
@@ -81,9 +133,12 @@ struct Job {
     target: Target,
     state: RefCell<State>,
     progress: RefCell<s3::Progress>,
+    speed: RefCell<SpeedMeter>,
     row: gtk::ListBoxRow,
     bar: gtk::ProgressBar,
     status: gtk::Label,
+    /// Speed and time left, while running.
+    rate: gtk::Label,
     retry_button: gtk::Button,
     close_button: gtk::Button,
 }
@@ -108,6 +163,7 @@ impl Job {
             self.status.remove_css_class(class);
         }
         self.status.set_tooltip_text(None);
+        self.rate.set_label("");
 
         let state = self.state.borrow().clone();
         match &state {
@@ -136,6 +192,7 @@ impl Job {
                     };
                     self.status.set_label(&text);
                     self.bar.set_fraction(done as f64 / total as f64);
+                    self.update_rate(done, total);
                 }
             }
             State::Done => {
@@ -155,6 +212,7 @@ impl Job {
         }
 
         let finished = !matches!(state, State::Queued | State::Running);
+        self.rate.set_visible(!self.rate.label().is_empty());
         self.bar.set_visible(!finished || state == State::Done);
         self.retry_button
             .set_visible(matches!(state, State::Failed(_) | State::Cancelled));
@@ -163,6 +221,25 @@ impl Job {
         } else {
             "Cancel"
         }));
+    }
+
+    /// Shows how fast the operation goes and how long it has left.
+    fn update_rate(&self, done: u64, total: u64) {
+        let Some(speed) = self.speed.borrow_mut().sample(done) else {
+            return;
+        };
+        let left = if speed > 0.0 {
+            let seconds = (total.saturating_sub(done) as f64 / speed).ceil() as u64;
+            format!("{} left", format_duration(seconds))
+        } else {
+            "Stalled".to_string()
+        };
+        let text = if self.counts_files() {
+            left
+        } else {
+            format!("{}/s · {left}", glib::format_size(speed as u64))
+        };
+        self.rate.set_label(&text);
     }
 }
 
@@ -301,17 +378,26 @@ impl TransferQueue {
 
         let status = gtk::Label::builder()
             .xalign(0.0)
+            .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["caption", "numeric"])
             .build();
+        let rate = gtk::Label::builder()
+            .xalign(1.0)
+            .visible(false)
+            .css_classes(["caption", "numeric", "dim-label"])
+            .build();
+        let status_line = gtk::Box::builder().spacing(6).build();
+        status_line.append(&status);
+        status_line.append(&rate);
         let bar = gtk::ProgressBar::builder().pulse_step(0.2).build();
         let progress_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(4)
             .valign(gtk::Align::Center)
-            .width_request(220)
+            .width_request(300)
             .build();
-        progress_box.append(&status);
+        progress_box.append(&status_line);
         progress_box.append(&bar);
 
         let retry_button = gtk::Button::builder()
@@ -349,9 +435,11 @@ impl TransferQueue {
             target: spec.target,
             state: RefCell::new(State::Queued),
             progress: RefCell::new(s3::Progress::default()),
+            speed: RefCell::new(SpeedMeter::default()),
             row,
             bar,
             status,
+            rate,
             retry_button,
             close_button,
         });
@@ -437,6 +525,7 @@ impl TransferQueue {
 
     fn start(self: &Rc<Self>, job: Rc<Job>) {
         *job.state.borrow_mut() = State::Running;
+        job.speed.borrow_mut().reset();
         self.running.set(self.running.get() + 1);
         job.update_row();
         self.start_ticking();

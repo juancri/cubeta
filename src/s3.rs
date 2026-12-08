@@ -185,7 +185,9 @@ impl Progress {
 
     /// Zero while unknown.
     pub fn total(&self) -> u64 {
-        self.total.load(Ordering::Relaxed)
+        // Pairs with set_total, so whatever was added before the total was
+        // set is visible once the total is.
+        self.total.load(Ordering::Acquire)
     }
 
     pub fn cancel(&self) {
@@ -197,7 +199,7 @@ impl Progress {
     }
 
     fn set_total(&self, total: u64) {
-        self.total.store(total, Ordering::Relaxed);
+        self.total.store(total, Ordering::Release);
     }
 
     fn add(&self, amount: u64) {
@@ -288,8 +290,10 @@ async fn download_rest(
         .await
         .map_err(describe)?;
     let total = head.content_length().unwrap_or(0).max(0) as u64;
-    progress.set_total(total);
+    // What is already on disk counts as done before the total shows up, so
+    // the queue never mistakes it for transfer speed.
     progress.add(offset.min(total));
+    progress.set_total(total);
     if offset >= total {
         return Ok(());
     }
