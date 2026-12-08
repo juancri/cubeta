@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.juancri.Cubeta</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Cubeta</name>
+  <summary>Browse Amazon S3 and S3-compatible storage</summary>
+  <description>
+    <p>
+      Cubeta is a simple two-pane file browser for Amazon S3 and S3-compatible
+      services such as MinIO or Cloudflare R2. Your computer is on the left,
+      the bucket on the right: double-click a file to copy it to the other side.
+    </p>
+    <ul>
+      <li>Sign in with your AWS CLI profiles or with access keys</li>
+      <li>Browse all your buckets or pin a connection to one bucket</li>
+      <li>Works with custom S3 endpoints</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.juancri.Cubeta.desktop</launchable>
+  <developer id="io.github.juancri">
+    <name>juancri</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">700</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-07"/>
+  </releases>
+</component>

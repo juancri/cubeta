@@ -1,0 +1,73 @@
+mod config;
+mod pane;
+mod queue;
+mod s3;
+mod window;
+mod wizard;
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+
+const APP_ID: &str = "io.github.juancri.Cubeta";
+
+fn main() -> glib::ExitCode {
+    glib::set_application_name("Cubeta");
+
+    let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_startup(|app| {
+        load_css();
+        setup_actions(app);
+    });
+    app.connect_activate(|app| {
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
+        window::Window::new(app).present();
+    });
+    app.run()
+}
+
+/// The selected row of the list without keyboard focus is shown in grey,
+/// so it is clear which side the keyboard acts on.
+const CSS: &str = "
+columnview.file-list:not(:focus-within) > listview > row:selected {
+  background-color: alpha(currentColor, 0.1);
+}
+";
+
+fn load_css() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CSS);
+    gtk::style_context_add_provider_for_display(
+        &gtk::gdk::Display::default().expect("no display"),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+fn setup_actions(app: &adw::Application) {
+    let quit = gio::ActionEntry::builder("quit")
+        .activate(|app: &adw::Application, _, _| app.quit())
+        .build();
+    let about = gio::ActionEntry::builder("about")
+        .activate(|app: &adw::Application, _, _| {
+            let dialog = adw::AboutDialog::builder()
+                .application_name("Cubeta")
+                .application_icon(APP_ID)
+                .developer_name("juancri")
+                .version(env!("CARGO_PKG_VERSION"))
+                .comments("Browse Amazon S3 and S3-compatible storage")
+                .license_type(gtk::License::Gpl30)
+                .build();
+            dialog.present(app.active_window().as_ref());
+        })
+        .build();
+    app.add_action_entries([quit, about]);
+
+    app.set_accels_for_action("app.quit", &["<Ctrl>q"]);
+    app.set_accels_for_action("window.close", &["<Ctrl>w"]);
+    app.set_accels_for_action("win.new-connection", &["<Ctrl>n"]);
+    app.set_accels_for_action("win.show-hidden", &["<Ctrl>h"]);
+    app.set_accels_for_action("win.reload", &["F5", "<Ctrl>r"]);
+}

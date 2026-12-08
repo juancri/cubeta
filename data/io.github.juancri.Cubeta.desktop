@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Cubeta
+Comment=Browse Amazon S3 and S3-compatible storage
+Exec=cubeta
+Icon=io.github.juancri.Cubeta
+Terminal=false
+Type=Application
+Categories=GTK;Network;FileTransfer;
+Keywords=S3;AWS;Amazon;Bucket;Cloud;Storage;MinIO;R2;
+StartupNotify=true

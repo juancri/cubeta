@@ -1,0 +1,653 @@
+//! S3 operations. Everything here runs on the Tokio runtime, never on the
+//! GTK main thread.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use aws_config::BehaviorVersion;
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::Region;
+use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::config::{Connection, Credentials};
+use crate::pane::{Entry, EntryKind};
+
+const DEFAULT_REGION: &str = "us-east-1";
+
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| tokio::runtime::Runtime::new().expect("could not start the Tokio runtime"))
+}
+
+/// Turns an SDK error into a message a person can read.
+fn describe<E, R>(err: SdkError<E, R>) -> String
+where
+    E: ProvideErrorMetadata + Error + 'static,
+    R: std::fmt::Debug + 'static,
+{
+    match (err.code(), err.message()) {
+        (_, Some(message)) => message.to_string(),
+        (Some(code), None) => code.to_string(),
+        _ => DisplayErrorContext(&err).to_string(),
+    }
+}
+
+pub async fn client(conn: &Connection) -> Client {
+    let mut loader = aws_config::defaults(BehaviorVersion::latest());
+    match &conn.credentials {
+        Credentials::Profile { profile } => loader = loader.profile_name(profile),
+        Credentials::Keys {
+            access_key_id,
+            secret_access_key,
+        } => {
+            loader = loader.credentials_provider(aws_sdk_s3::config::Credentials::new(
+                access_key_id,
+                secret_access_key,
+                None,
+                None,
+                "cubeta",
+            ));
+        }
+    }
+    if let Some(region) = &conn.region {
+        loader = loader.region(Region::new(region.clone()));
+    }
+
+    let shared = loader.load().await;
+    let mut builder = aws_sdk_s3::config::Builder::from(&shared);
+    if shared.region().is_none() {
+        builder = builder.region(Region::from_static(DEFAULT_REGION));
+    }
+    if let Some(endpoint) = &conn.endpoint {
+        builder = builder.endpoint_url(endpoint).force_path_style(true);
+    }
+    Client::from_conf(builder.build())
+}
+
+/// Amazon S3 only serves a bucket from its own region, so a connection that
+/// browses every bucket needs a client per region.
+pub async fn bucket_client(base: &Client, conn: &Connection, bucket: &str) -> Client {
+    if conn.endpoint.is_some() {
+        return base.clone();
+    }
+    let Ok(output) = base.get_bucket_location().bucket(bucket).send().await else {
+        return base.clone();
+    };
+    let region = match output.location_constraint().map(|c| c.as_str()) {
+        None | Some("") => DEFAULT_REGION,
+        Some("EU") => "eu-west-1",
+        Some(region) => region,
+    };
+    if base.config().region().map(|r| r.as_ref()) == Some(region) {
+        return base.clone();
+    }
+    let config = base
+        .config()
+        .to_builder()
+        .region(Region::new(region.to_string()))
+        .build();
+    Client::from_conf(config)
+}
+
+pub async fn bucket_names(client: &Client) -> Result<Vec<String>, String> {
+    let output = client.list_buckets().send().await.map_err(describe)?;
+    Ok(output
+        .buckets()
+        .iter()
+        .filter_map(|b| b.name().map(str::to_string))
+        .collect())
+}
+
+pub async fn list_buckets(client: &Client) -> Result<Vec<Entry>, String> {
+    let output = client.list_buckets().send().await.map_err(describe)?;
+    Ok(output
+        .buckets()
+        .iter()
+        .filter_map(|b| {
+            Some(Entry {
+                name: b.name()?.to_string(),
+                kind: EntryKind::Bucket,
+                size: None,
+                modified: b.creation_date().map(|d| d.secs()),
+            })
+        })
+        .collect())
+}
+
+/// Lists one "folder" of a bucket: the objects and common prefixes directly
+/// under `prefix`.
+pub async fn list(client: &Client, bucket: &str, prefix: &str) -> Result<Vec<Entry>, String> {
+    let mut entries = Vec::new();
+    let mut pages = client
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(prefix)
+        .delimiter("/")
+        .into_paginator()
+        .send();
+
+    while let Some(page) = pages.next().await {
+        let page = page.map_err(describe)?;
+        for common in page.common_prefixes() {
+            let Some(name) = common.prefix().and_then(|p| p.strip_prefix(prefix)) else {
+                continue;
+            };
+            let name = name.trim_end_matches('/');
+            if !name.is_empty() {
+                entries.push(Entry {
+                    name: name.to_string(),
+                    kind: EntryKind::Dir,
+                    size: None,
+                    modified: None,
+                });
+            }
+        }
+        for object in page.contents() {
+            let Some(name) = object.key().and_then(|k| k.strip_prefix(prefix)) else {
+                continue;
+            };
+            // The folder placeholder object some tools create ("prefix/").
+            if name.is_empty() {
+                continue;
+            }
+            entries.push(Entry {
+                name: name.to_string(),
+                kind: EntryKind::File,
+                size: object.size().map(|s| s.max(0) as u64),
+                modified: object.last_modified().map(|d| d.secs()),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Uploads larger than this go in parts, which reports progress as each part
+/// finishes and lifts the 5 GB limit of a single PUT.
+const PART_SIZE: u64 = 8 * 1024 * 1024;
+/// S3 accepts at most this many parts per upload.
+const MAX_PARTS: u64 = 10_000;
+
+/// Shared between a running operation and the queue that shows it.
+#[derive(Clone, Default)]
+pub struct Progress {
+    done: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Progress {
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    /// Zero while unknown.
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn set_total(&self, total: u64) {
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    fn add(&self, amount: u64) {
+        self.done.fetch_add(amount, Ordering::Relaxed);
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            Err("Cancelled".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Downloads an object to `dest`, writing to a temporary file first so a
+/// failed or cancelled transfer never leaves a truncated file behind.
+pub async fn download(
+    client: Client,
+    bucket: String,
+    key: String,
+    dest: PathBuf,
+    progress: Progress,
+) -> Result<(), String> {
+    let output = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .map_err(describe)?;
+    progress.set_total(output.content_length().unwrap_or(0).max(0) as u64);
+
+    let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".part");
+    let tmp = dest.with_file_name(tmp_name);
+
+    let result = async {
+        let mut file = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut body = output.body;
+        while let Some(chunk) = body.try_next().await.map_err(|e| e.to_string())? {
+            progress.check()?;
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            progress.add(chunk.len() as u64);
+        }
+        file.flush().await.map_err(|e| e.to_string())?;
+        tokio::fs::rename(&tmp, &dest)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
+}
+
+pub async fn upload(
+    client: Client,
+    bucket: String,
+    key: String,
+    path: PathBuf,
+    content_type: Option<String>,
+    progress: Progress,
+) -> Result<(), String> {
+    let size = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| e.to_string())?
+        .len();
+    progress.set_total(size);
+
+    if size <= PART_SIZE {
+        let body = ByteStream::from_path(&path)
+            .await
+            .map_err(|e| e.to_string())?;
+        client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(body)
+            .set_content_type(content_type)
+            .send()
+            .await
+            .map_err(describe)?;
+        progress.add(size);
+        return Ok(());
+    }
+
+    let created = client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(&key)
+        .set_content_type(content_type)
+        .send()
+        .await
+        .map_err(describe)?;
+    let upload_id = created
+        .upload_id()
+        .ok_or("The server did not start the upload")?
+        .to_string();
+
+    let part_size = PART_SIZE.max(size.div_ceil(MAX_PARTS));
+    let result = async {
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut parts = Vec::new();
+        for number in 1.. {
+            progress.check()?;
+            let mut buffer = Vec::with_capacity(part_size as usize);
+            (&mut file)
+                .take(part_size)
+                .read_to_end(&mut buffer)
+                .await
+                .map_err(|e| e.to_string())?;
+            if buffer.is_empty() {
+                break;
+            }
+            let length = buffer.len() as u64;
+            let output = client
+                .upload_part()
+                .bucket(&bucket)
+                .key(&key)
+                .upload_id(&upload_id)
+                .part_number(number)
+                .body(ByteStream::from(buffer))
+                .send()
+                .await
+                .map_err(describe)?;
+            parts.push(
+                CompletedPart::builder()
+                    .part_number(number)
+                    .set_e_tag(output.e_tag().map(str::to_string))
+                    .build(),
+            );
+            progress.add(length);
+        }
+        client
+            .complete_multipart_upload()
+            .bucket(&bucket)
+            .key(&key)
+            .upload_id(&upload_id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build(),
+            )
+            .send()
+            .await
+            .map_err(describe)?;
+        Ok(())
+    }
+    .await;
+
+    if result.is_err() {
+        // Otherwise the parts already sent stay stored (and billed).
+        let _ = client
+            .abort_multipart_upload()
+            .bucket(&bucket)
+            .key(&key)
+            .upload_id(&upload_id)
+            .send()
+            .await;
+    }
+    result
+}
+
+/// Every key under `prefix`, at any depth: what deleting a folder removes.
+pub async fn list_keys(
+    client: Client,
+    bucket: String,
+    prefix: String,
+) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    let mut pages = client
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(prefix)
+        .into_paginator()
+        .send();
+    while let Some(page) = pages.next().await {
+        let page = page.map_err(describe)?;
+        keys.extend(
+            page.contents()
+                .iter()
+                .filter_map(|o| o.key().map(str::to_string)),
+        );
+    }
+    Ok(keys)
+}
+
+/// Deletes the given keys, up to 1000 per request. Progress counts keys.
+pub async fn delete_keys(
+    client: Client,
+    bucket: String,
+    keys: Vec<String>,
+    progress: Progress,
+) -> Result<(), String> {
+    progress.set_total(keys.len() as u64);
+
+    // A single object goes through DeleteObject, which every S3-compatible
+    // service supports.
+    if let [key] = keys.as_slice() {
+        client
+            .delete_object()
+            .bucket(&bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(describe)?;
+        progress.add(1);
+        return Ok(());
+    }
+
+    for chunk in keys.chunks(1000) {
+        progress.check()?;
+        let objects = chunk
+            .iter()
+            .map(|key| ObjectIdentifier::builder().key(key).build())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let delete = Delete::builder()
+            .set_objects(Some(objects))
+            .quiet(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let output = client
+            .delete_objects()
+            .bucket(&bucket)
+            .delete(delete)
+            .send()
+            .await
+            .map_err(describe)?;
+        if let Some(error) = output.errors().first() {
+            let failed = output.errors().len();
+            return Err(format!(
+                "Could not delete {failed} file(s). {}: {}",
+                error.key().unwrap_or_default(),
+                error.message().or(error.code()).unwrap_or("unknown error"),
+            ));
+        }
+        progress.add(chunk.len() as u64);
+    }
+    Ok(())
+}
+
+/// Integration tests against a real S3-compatible server. They are ignored by
+/// default and work under a unique prefix of an existing bucket, which they
+/// leave as they found it:
+///
+/// ```sh
+/// CUBETA_TEST_PROFILE=name CUBETA_TEST_BUCKET=bucket cargo test -- --ignored
+/// ```
+///
+/// Instead of a profile, CUBETA_TEST_KEY and CUBETA_TEST_SECRET set access
+/// keys and CUBETA_TEST_ENDPOINT an S3-compatible endpoint.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_connection() -> Connection {
+        let var = |name: &str| std::env::var(name).ok();
+        let credentials = match var("CUBETA_TEST_PROFILE") {
+            Some(profile) => Credentials::Profile { profile },
+            None => Credentials::Keys {
+                access_key_id: var("CUBETA_TEST_KEY")
+                    .expect("set CUBETA_TEST_PROFILE or CUBETA_TEST_KEY"),
+                secret_access_key: var("CUBETA_TEST_SECRET").expect("set CUBETA_TEST_SECRET"),
+            },
+        };
+        Connection {
+            id: "test".into(),
+            name: "test".into(),
+            credentials,
+            region: var("CUBETA_TEST_REGION"),
+            endpoint: var("CUBETA_TEST_ENDPOINT"),
+            bucket: var("CUBETA_TEST_BUCKET"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn transfers_round_trip() {
+        let conn = test_connection();
+        let bucket = conn.bucket.clone().expect("set CUBETA_TEST_BUCKET");
+        let base = client(&conn).await;
+        let client = bucket_client(&base, &conn, &bucket).await;
+        let root = format!("cubeta-test-{}/", std::process::id());
+        let key = |path: &str| format!("{root}{path}");
+
+        let dir = std::env::temp_dir().join(root.trim_end_matches('/'));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 20 MiB + a bit: three multipart parts.
+        let data: Vec<u8> = (0..20 * 1024 * 1024 + 123)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let source = dir.join("big.bin");
+        std::fs::write(&source, &data).unwrap();
+        let progress = Progress::default();
+        upload(
+            client.clone(),
+            bucket.clone(),
+            key("folder/big.bin"),
+            source.clone(),
+            None,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(progress.done(), data.len() as u64);
+        assert_eq!(progress.total(), data.len() as u64);
+
+        // A small file goes through a single PUT.
+        let small = dir.join("small.txt");
+        std::fs::write(&small, b"hola").unwrap();
+        upload(
+            client.clone(),
+            bucket.clone(),
+            key("folder/sub/small.txt"),
+            small,
+            Some("text/plain".into()),
+            Progress::default(),
+        )
+        .await
+        .unwrap();
+        let head = client
+            .head_object()
+            .bucket(&bucket)
+            .key(key("folder/sub/small.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.content_type(), Some("text/plain"));
+
+        let entries = list(&client, &bucket, &key("folder/")).await.unwrap();
+        let mut names: Vec<_> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind.clone()))
+            .collect();
+        names.sort_by_key(|(name, _)| *name);
+        assert_eq!(
+            names,
+            [("big.bin", EntryKind::File), ("sub", EntryKind::Dir)]
+        );
+
+        let dest = dir.join("downloaded.bin");
+        let progress = Progress::default();
+        download(
+            client.clone(),
+            bucket.clone(),
+            key("folder/big.bin"),
+            dest.clone(),
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            std::fs::read(&dest).unwrap() == data,
+            "downloaded data differs"
+        );
+        assert_eq!(progress.done(), data.len() as u64);
+
+        // A cancelled download leaves nothing behind.
+        let cancelled = Progress::default();
+        cancelled.cancel();
+        let dest2 = dir.join("cancelled.bin");
+        let result = download(
+            client.clone(),
+            bucket.clone(),
+            key("folder/big.bin"),
+            dest2.clone(),
+            cancelled,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!dest2.exists());
+        assert!(!dir.join("cancelled.bin.part").exists());
+
+        // A cancelled multipart upload is aborted and creates no object.
+        let cancelled = Progress::default();
+        cancelled.cancel();
+        let result = upload(
+            client.clone(),
+            bucket.clone(),
+            key("folder/never.bin"),
+            source,
+            None,
+            cancelled,
+        )
+        .await;
+        assert!(result.is_err());
+        let uploads = client
+            .list_multipart_uploads()
+            .bucket(&bucket)
+            .prefix(&root)
+            .send()
+            .await
+            .unwrap();
+        assert!(uploads.uploads().is_empty(), "multipart upload left behind");
+
+        // Deleting the folder removes everything under it.
+        let keys = list_keys(client.clone(), bucket.clone(), key("folder/"))
+            .await
+            .unwrap();
+        assert_eq!(keys.len(), 2);
+        let progress = Progress::default();
+        delete_keys(client.clone(), bucket.clone(), keys, progress.clone())
+            .await
+            .unwrap();
+        assert_eq!(progress.done(), 2);
+        assert!(
+            list_keys(client.clone(), bucket.clone(), root.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A single file goes through DeleteObject.
+        upload(
+            client.clone(),
+            bucket.clone(),
+            key("one.txt"),
+            dir.join("downloaded.bin"),
+            None,
+            Progress::default(),
+        )
+        .await
+        .unwrap();
+        delete_keys(
+            client.clone(),
+            bucket.clone(),
+            vec![key("one.txt")],
+            Progress::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            list_keys(client.clone(), bucket.clone(), root.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
