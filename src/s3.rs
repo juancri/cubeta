@@ -11,7 +11,10 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Region;
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
+use aws_sdk_s3::types::{
+    CompletedMultipartUpload, CompletedPart, Delete, ObjectCannedAcl, ObjectIdentifier,
+    ServerSideEncryption, StorageClass,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::{Connection, Credentials};
@@ -314,12 +317,138 @@ async fn download_rest(
     file.flush().await.map_err(|e| e.to_string())
 }
 
+/// Server-side encryption for uploaded objects.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Encryption {
+    /// Whatever the bucket's default encryption is.
+    #[default]
+    BucketDefault,
+    /// SSE-S3: keys managed by S3 (AES-256).
+    S3,
+    /// SSE-KMS, with the AWS managed key when no key id is given.
+    Kms { key_id: Option<String> },
+}
+
+/// Settings for uploaded objects. Each `None` or empty value leaves the
+/// bucket's default.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UploadOptions {
+    /// Canned ACL, such as "public-read".
+    pub acl: Option<String>,
+    /// Such as "STANDARD_IA" or "GLACIER_IR".
+    pub storage_class: Option<String>,
+    pub encryption: Encryption,
+    /// Replaces the type detected from each file's name.
+    pub content_type: Option<String>,
+    pub cache_control: Option<String>,
+    pub content_disposition: Option<String>,
+    /// User metadata, stored as x-amz-meta-* headers.
+    pub metadata: Vec<(String, String)>,
+    pub tags: Vec<(String, String)>,
+}
+
+impl UploadOptions {
+    /// A short description of what differs from the defaults, for the queue.
+    pub fn describe(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(acl) = &self.acl {
+            parts.push(format!("ACL {acl}"));
+        }
+        if let Some(class) = &self.storage_class {
+            parts.push(class.clone());
+        }
+        match &self.encryption {
+            Encryption::BucketDefault => {}
+            Encryption::S3 => parts.push("SSE-S3".into()),
+            Encryption::Kms { .. } => parts.push("SSE-KMS".into()),
+        }
+        for (value, name) in [
+            (&self.content_type, "Content-Type"),
+            (&self.cache_control, "Cache-Control"),
+            (&self.content_disposition, "Content-Disposition"),
+        ] {
+            if value.is_some() {
+                parts.push(name.to_string());
+            }
+        }
+        let count =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        if !self.metadata.is_empty() {
+            parts.push(count(
+                self.metadata.len(),
+                "metadata field",
+                "metadata fields",
+            ));
+        }
+        if !self.tags.is_empty() {
+            parts.push(count(self.tags.len(), "tag", "tags"));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    fn metadata_map(&self) -> Option<std::collections::HashMap<String, String>> {
+        (!self.metadata.is_empty()).then(|| self.metadata.iter().cloned().collect())
+    }
+
+    /// Tags as the URL query the Tagging header expects.
+    fn tagging(&self) -> Option<String> {
+        (!self.tags.is_empty()).then(|| {
+            self.tags
+                .iter()
+                .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+                .collect::<Vec<_>>()
+                .join("&")
+        })
+    }
+
+    fn sse(&self) -> (Option<ServerSideEncryption>, Option<String>) {
+        match &self.encryption {
+            Encryption::BucketDefault => (None, None),
+            Encryption::S3 => (Some(ServerSideEncryption::Aes256), None),
+            Encryption::Kms { key_id } => (Some(ServerSideEncryption::AwsKms), key_id.clone()),
+        }
+    }
+}
+
+/// Percent-encodes everything but unreserved characters.
+fn form_encode(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// Applies `UploadOptions` to a PutObject or CreateMultipartUpload request,
+/// which have the same setters but different types.
+macro_rules! with_options {
+    ($request:expr, $options:expr) => {{
+        let options: &UploadOptions = $options;
+        let (sse, kms_key) = options.sse();
+        $request
+            .set_acl(options.acl.as_deref().map(ObjectCannedAcl::from))
+            .set_storage_class(options.storage_class.as_deref().map(StorageClass::from))
+            .set_server_side_encryption(sse)
+            .set_ssekms_key_id(kms_key)
+            .set_content_type(options.content_type.clone())
+            .set_cache_control(options.cache_control.clone())
+            .set_content_disposition(options.content_disposition.clone())
+            .set_metadata(options.metadata_map())
+            .set_tagging(options.tagging())
+    }};
+}
+
 pub async fn upload(
     client: Client,
     bucket: String,
     key: String,
     path: PathBuf,
-    content_type: Option<String>,
+    options: UploadOptions,
     progress: Progress,
 ) -> Result<(), String> {
     let size = tokio::fs::metadata(&path)
@@ -332,12 +461,10 @@ pub async fn upload(
         let body = ByteStream::from_path(&path)
             .await
             .map_err(|e| e.to_string())?;
-        client
-            .put_object()
+        with_options!(client.put_object(), &options)
             .bucket(bucket)
             .key(key)
             .body(body)
-            .set_content_type(content_type)
             .send()
             .await
             .map_err(describe)?;
@@ -345,11 +472,9 @@ pub async fn upload(
         return Ok(());
     }
 
-    let created = client
-        .create_multipart_upload()
+    let created = with_options!(client.create_multipart_upload(), &options)
         .bucket(&bucket)
         .key(&key)
-        .set_content_type(content_type)
         .send()
         .await
         .map_err(describe)?;
@@ -632,7 +757,7 @@ mod tests {
             bucket.clone(),
             key("folder/big.bin"),
             source.clone(),
-            None,
+            UploadOptions::default(),
             progress.clone(),
         )
         .await
@@ -648,7 +773,10 @@ mod tests {
             bucket.clone(),
             key("folder/sub/small.txt"),
             small,
-            Some("text/plain".into()),
+            UploadOptions {
+                content_type: Some("text/plain".into()),
+                ..Default::default()
+            },
             Progress::default(),
         )
         .await
@@ -716,7 +844,7 @@ mod tests {
             bucket.clone(),
             key("folder/never.bin"),
             source,
-            None,
+            UploadOptions::default(),
             cancelled,
         )
         .await;
@@ -818,7 +946,7 @@ mod tests {
             bucket.clone(),
             key("one.txt"),
             dir.join("downloaded.bin"),
-            None,
+            UploadOptions::default(),
             Progress::default(),
         )
         .await
@@ -837,6 +965,99 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // Upload options reach the object, with a single PUT and with a
+        // multipart upload.
+        let options = UploadOptions {
+            acl: Some("bucket-owner-full-control".into()),
+            storage_class: Some("STANDARD_IA".into()),
+            encryption: Encryption::S3,
+            content_type: Some("application/x-cubeta".into()),
+            cache_control: Some("max-age=60".into()),
+            content_disposition: Some("attachment; filename=\"x.bin\"".into()),
+            metadata: vec![("origin".into(), "cubeta test".into())],
+            tags: vec![
+                ("project".into(), "cubeta".into()),
+                ("note".into(), "a+b=c ñ/@:".into()),
+            ],
+        };
+        let medium = dir.join("medium.bin");
+        std::fs::write(&medium, &data[..9 * 1024 * 1024]).unwrap();
+        for (name, path) in [
+            ("opt-small.txt", dir.join("small.txt")),
+            ("opt-multi.bin", medium),
+        ] {
+            upload(
+                client.clone(),
+                bucket.clone(),
+                key(name),
+                path,
+                options.clone(),
+                Progress::default(),
+            )
+            .await
+            .unwrap();
+            let head = client
+                .head_object()
+                .bucket(&bucket)
+                .key(key(name))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(head.content_type(), Some("application/x-cubeta"), "{name}");
+            assert_eq!(head.cache_control(), Some("max-age=60"), "{name}");
+            assert_eq!(
+                head.content_disposition(),
+                Some("attachment; filename=\"x.bin\""),
+                "{name}"
+            );
+            assert_eq!(
+                head.storage_class(),
+                Some(&StorageClass::StandardIa),
+                "{name}"
+            );
+            assert_eq!(
+                head.server_side_encryption(),
+                Some(&ServerSideEncryption::Aes256),
+                "{name}"
+            );
+            assert_eq!(
+                head.metadata()
+                    .and_then(|m| m.get("origin"))
+                    .map(String::as_str),
+                Some("cubeta test"),
+                "{name}"
+            );
+            let tagging = client
+                .get_object_tagging()
+                .bucket(&bucket)
+                .key(key(name))
+                .send()
+                .await
+                .unwrap();
+            let mut tags: Vec<(String, String)> = tagging
+                .tag_set()
+                .iter()
+                .map(|t| (t.key().to_string(), t.value().to_string()))
+                .collect();
+            tags.sort();
+            assert_eq!(
+                tags,
+                [
+                    ("note".to_string(), "a+b=c ñ/@:".to_string()),
+                    ("project".to_string(), "cubeta".to_string())
+                ],
+                "{name}"
+            );
+        }
+        delete_keys(
+            client.clone(),
+            bucket.clone(),
+            vec![key("opt-small.txt"), key("opt-multi.bin")],
+            Progress::default(),
+        )
+        .await
+        .unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

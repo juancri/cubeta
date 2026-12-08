@@ -24,7 +24,7 @@ pub enum Operation {
         path: PathBuf,
         bucket: String,
         key: String,
-        content_type: Option<String>,
+        options: s3::UploadOptions,
     },
     Download {
         bucket: String,
@@ -448,13 +448,13 @@ impl TransferQueue {
                 path,
                 bucket,
                 key,
-                content_type,
+                options,
             } => s3::runtime().spawn(s3::upload(
                 client,
                 bucket,
                 key,
                 path,
-                content_type,
+                options,
                 progress.clone(),
             )),
             Operation::Download {

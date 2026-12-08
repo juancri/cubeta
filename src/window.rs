@@ -18,7 +18,7 @@ use crate::conflicts::{self, Action, Conflict, Direction};
 use crate::connections;
 use crate::pane::{Column, Entry, EntryKind, FilePane};
 use crate::queue::{JobSpec, Operation, Target, TransferQueue};
-use crate::{plan, s3, wizard};
+use crate::{plan, s3, upload_options, wizard};
 
 const LOCAL_COLUMNS: &[Column] = &[
     Column::Name,
@@ -112,6 +112,8 @@ pub struct Window {
     connections_menu: gio::Menu,
     open_action: gio::SimpleAction,
     queue: Rc<TransferQueue>,
+    /// The last options used with "Upload With Options", offered again.
+    upload_options: RefCell<s3::UploadOptions>,
     /// The side that last had the keyboard focus.
     active: Cell<Side>,
     /// A background reload of each side is already scheduled.
@@ -267,6 +269,7 @@ impl Window {
             connections_menu,
             open_action,
             queue,
+            upload_options: RefCell::default(),
             active: Cell::new(Side::Local),
             local_refresh_pending: Cell::new(false),
             remote_refresh_pending: Cell::new(false),
@@ -403,6 +406,13 @@ impl Window {
             this.upload(entries)
         });
         let this = self.clone();
+        pane.add_context_action(
+            "transfer-options",
+            "Upload With O_ptions…",
+            all_items,
+            move |entries| this.upload_with_options(entries),
+        );
+        let this = self.clone();
         pane.add_context_action("rename", "Re_name…", single_item, move |entries| {
             this.rename(Side::Local, entries)
         });
@@ -490,6 +500,11 @@ impl Window {
         add(
             "upload",
             Box::new(move || this.upload(this.local.selected_entries())),
+        );
+        let this = self.clone();
+        add(
+            "upload-with-options",
+            Box::new(move || this.upload_with_options(this.local.selected_entries())),
         );
         let this = self.clone();
         add(
@@ -1363,6 +1378,37 @@ impl Window {
     }
 
     fn upload(self: &Rc<Self>, entries: Vec<Entry>) {
+        self.upload_with(entries, s3::UploadOptions::default());
+    }
+
+    /// Asks for ACL, storage class, headers and so on, then uploads.
+    fn upload_with_options(self: &Rc<Self>, entries: Vec<Entry>) {
+        let entries: Vec<Entry> = entries.into_iter().filter(Entry::is_item).collect();
+        if entries.is_empty() {
+            return;
+        }
+        let Some(location) = self.remote_location() else {
+            self.toast("Open a bucket to upload files");
+            return;
+        };
+        let what = match entries.as_slice() {
+            [entry] => format!("“{}”", entry.name),
+            _ => format!("{} items", entries.len()),
+        };
+        let summary = format!("{what} to s3://{}/{}", location.bucket, location.prefix);
+        let this = self.clone();
+        upload_options::present(
+            &self.window,
+            &summary,
+            self.upload_options.borrow().clone(),
+            move |options| {
+                *this.upload_options.borrow_mut() = options.clone();
+                this.upload_with(entries, options);
+            },
+        );
+    }
+
+    fn upload_with(self: &Rc<Self>, entries: Vec<Entry>, options: s3::UploadOptions) {
         let entries: Vec<Entry> = entries.into_iter().filter(Entry::is_item).collect();
         if entries.is_empty() {
             return;
@@ -1394,7 +1440,9 @@ impl Window {
                 Ok(items) if items.is_empty() => {
                     this.toast("Nothing to upload: the folders are empty")
                 }
-                Ok(items) => this.resolve_and_enqueue(Direction::Upload, items, location, dir),
+                Ok(items) => {
+                    this.resolve_and_enqueue(Direction::Upload, items, location, dir, options)
+                }
                 Err(error) => this.alert("Could Not Upload", &error),
             }
         });
@@ -1439,7 +1487,13 @@ impl Window {
                             this.toast("Nothing to download: the folders are empty");
                         }
                     } else {
-                        this.resolve_and_enqueue(Direction::Download, items, location, dir);
+                        this.resolve_and_enqueue(
+                            Direction::Download,
+                            items,
+                            location,
+                            dir,
+                            s3::UploadOptions::default(),
+                        );
                     }
                 }
                 Err(error) => this.alert("Could Not Download", &error),
@@ -1454,6 +1508,7 @@ impl Window {
         items: Vec<plan::Item>,
         location: Location,
         dir: PathBuf,
+        options: s3::UploadOptions,
     ) {
         let conflicts: Vec<Conflict> = items
             .iter()
@@ -1467,7 +1522,7 @@ impl Window {
             .collect();
         if conflicts.is_empty() {
             let actions = vec![Action::Replace; items.len()];
-            self.enqueue(direction, items, actions, &location, &dir);
+            self.enqueue(direction, items, actions, &location, &dir, &options);
             return;
         }
         let this = self.clone();
@@ -1481,7 +1536,7 @@ impl Window {
                     None => Action::Replace,
                 })
                 .collect();
-            this.enqueue(direction, items, actions, &location, &dir);
+            this.enqueue(direction, items, actions, &location, &dir, &options);
         });
     }
 
@@ -1492,6 +1547,7 @@ impl Window {
         actions: Vec<Action>,
         location: &Location,
         dir: &Path,
+        options: &s3::UploadOptions,
     ) {
         let Location {
             connection,
@@ -1499,22 +1555,33 @@ impl Window {
             prefix,
             client,
         } = location;
+        // What differs from the defaults, before the detected content
+        // types are filled in.
+        let extra = options.describe();
         for (item, action) in items.into_iter().zip(actions) {
             if action == Action::Skip {
                 continue;
             }
             let spec = match direction {
                 Direction::Upload => {
-                    let (content_type, _) = gio::content_type_guess(Some(&item.local), None);
+                    let mut options = options.clone();
+                    if options.content_type.is_none() {
+                        let (guess, _) = gio::content_type_guess(Some(&item.local), None);
+                        options.content_type =
+                            gio::content_type_get_mime_type(&guess).map(|m| m.to_string());
+                    }
+                    let mut detail = format!("{} → s3://{bucket}/{prefix}", display_path(dir));
+                    if let Some(extra) = &extra {
+                        detail.push_str(&format!(" · {extra}"));
+                    }
                     JobSpec {
                         client: client.clone(),
-                        detail: format!("{} → s3://{bucket}/{prefix}", display_path(dir)),
+                        detail,
                         operation: Operation::Upload {
                             path: item.local,
                             bucket: bucket.clone(),
                             key: item.key,
-                            content_type: gio::content_type_get_mime_type(&content_type)
-                                .map(|m| m.to_string()),
+                            options,
                         },
                         name: item.name,
                         target: Target::Remote {
