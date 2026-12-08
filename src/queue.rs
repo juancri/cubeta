@@ -30,10 +30,17 @@ pub enum Operation {
         bucket: String,
         key: String,
         dest: PathBuf,
+        /// Append what is missing to an existing shorter file.
+        resume: bool,
     },
     Delete {
         bucket: String,
         keys: Vec<String>,
+    },
+    /// Copies each key to its new name, then deletes the old ones.
+    Rename {
+        bucket: String,
+        pairs: Vec<(String, String)>,
     },
 }
 
@@ -86,8 +93,12 @@ impl Job {
         matches!(*self.state.borrow(), State::Queued | State::Running)
     }
 
-    fn is_delete(&self) -> bool {
-        matches!(self.operation, Operation::Delete { .. })
+    /// Whether progress counts files rather than bytes.
+    fn counts_files(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::Delete { .. } | Operation::Rename { .. }
+        )
     }
 
     /// Brings the row in line with the job's state and progress.
@@ -114,7 +125,7 @@ impl Job {
                     self.status.set_label("Starting…");
                     self.bar.pulse();
                 } else {
-                    let text = if self.is_delete() {
+                    let text = if self.counts_files() {
                         format!("{done} of {total} files")
                     } else {
                         format!(
@@ -262,6 +273,7 @@ impl TransferQueue {
             Operation::Upload { .. } => ("go-up-symbolic", "Upload"),
             Operation::Download { .. } => ("go-down-symbolic", "Download"),
             Operation::Delete { .. } => ("user-trash-symbolic", "Delete"),
+            Operation::Rename { .. } => ("document-edit-symbolic", "Rename"),
         };
         let image = gtk::Image::builder()
             .icon_name(icon.0)
@@ -445,11 +457,24 @@ impl TransferQueue {
                 content_type,
                 progress.clone(),
             )),
-            Operation::Download { bucket, key, dest } => {
-                s3::runtime().spawn(s3::download(client, bucket, key, dest, progress.clone()))
-            }
+            Operation::Download {
+                bucket,
+                key,
+                dest,
+                resume,
+            } => s3::runtime().spawn(s3::download(
+                client,
+                bucket,
+                key,
+                dest,
+                resume,
+                progress.clone(),
+            )),
             Operation::Delete { bucket, keys } => {
                 s3::runtime().spawn(s3::delete_keys(client, bucket, keys, progress.clone()))
+            }
+            Operation::Rename { bucket, pairs } => {
+                s3::runtime().spawn(s3::rename_keys(client, bucket, pairs, progress.clone()))
             }
         };
 

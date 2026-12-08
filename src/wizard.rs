@@ -212,6 +212,7 @@ pub fn present(parent: &impl IsA<gtk::Widget>, on_added: impl Fn(Connection) + '
                 region: non_empty(region_row.text()),
                 endpoint: non_empty(endpoint_row.text()),
                 bucket: non_empty(bucket_row.text()),
+                history: Vec::new(),
             }
         }
     });

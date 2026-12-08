@@ -111,10 +111,8 @@ pub async fn list_buckets(client: &Client) -> Result<Vec<Entry>, String> {
         .iter()
         .filter_map(|b| {
             Some(Entry {
-                name: b.name()?.to_string(),
-                kind: EntryKind::Bucket,
-                size: None,
                 modified: b.creation_date().map(|d| d.secs()),
+                ..Entry::new(b.name()?, EntryKind::Bucket)
             })
         })
         .collect())
@@ -140,12 +138,7 @@ pub async fn list(client: &Client, bucket: &str, prefix: &str) -> Result<Vec<Ent
             };
             let name = name.trim_end_matches('/');
             if !name.is_empty() {
-                entries.push(Entry {
-                    name: name.to_string(),
-                    kind: EntryKind::Dir,
-                    size: None,
-                    modified: None,
-                });
+                entries.push(Entry::new(name, EntryKind::Dir));
             }
         }
         for object in page.contents() {
@@ -157,10 +150,11 @@ pub async fn list(client: &Client, bucket: &str, prefix: &str) -> Result<Vec<Ent
                 continue;
             }
             entries.push(Entry {
-                name: name.to_string(),
-                kind: EntryKind::File,
                 size: object.size().map(|s| s.max(0) as u64),
                 modified: object.last_modified().map(|d| d.secs()),
+                storage_class: object.storage_class().map(|c| c.as_str().to_string()),
+                etag: object.e_tag().map(|e| e.trim_matches('"').to_string()),
+                ..Entry::new(name, EntryKind::File)
             });
         }
     }
@@ -223,8 +217,17 @@ pub async fn download(
     bucket: String,
     key: String,
     dest: PathBuf,
+    resume: bool,
     progress: Progress,
 ) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if resume {
+        return download_rest(client, bucket, key, dest, progress).await;
+    }
     let output = client
         .get_object()
         .bucket(bucket)
@@ -259,6 +262,56 @@ pub async fn download(
         let _ = tokio::fs::remove_file(&tmp).await;
     }
     result
+}
+
+/// Appends to `dest` whatever it is missing of the object, as gftp's
+/// "Resume" does.
+async fn download_rest(
+    client: Client,
+    bucket: String,
+    key: String,
+    dest: PathBuf,
+    progress: Progress,
+) -> Result<(), String> {
+    let offset = tokio::fs::metadata(&dest)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let head = client
+        .head_object()
+        .bucket(&bucket)
+        .key(&key)
+        .send()
+        .await
+        .map_err(describe)?;
+    let total = head.content_length().unwrap_or(0).max(0) as u64;
+    progress.set_total(total);
+    progress.add(offset.min(total));
+    if offset >= total {
+        return Ok(());
+    }
+
+    let output = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .range(format!("bytes={offset}-"))
+        .send()
+        .await
+        .map_err(describe)?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&dest)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut body = output.body;
+    while let Some(chunk) = body.try_next().await.map_err(|e| e.to_string())? {
+        progress.check()?;
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        progress.add(chunk.len() as u64);
+    }
+    file.flush().await.map_err(|e| e.to_string())
 }
 
 pub async fn upload(
@@ -371,13 +424,19 @@ pub async fn upload(
     result
 }
 
-/// Every key under `prefix`, at any depth: what deleting a folder removes.
-pub async fn list_keys(
-    client: Client,
-    bucket: String,
-    prefix: String,
-) -> Result<Vec<String>, String> {
-    let mut keys = Vec::new();
+/// An object found by a recursive listing.
+pub struct ObjectInfo {
+    pub key: String,
+    pub size: u64,
+}
+
+/// Every object under `prefix`, at any depth.
+pub async fn list_objects(
+    client: &Client,
+    bucket: &str,
+    prefix: &str,
+) -> Result<Vec<ObjectInfo>, String> {
+    let mut objects = Vec::new();
     let mut pages = client
         .list_objects_v2()
         .bucket(bucket)
@@ -386,13 +445,76 @@ pub async fn list_keys(
         .send();
     while let Some(page) = pages.next().await {
         let page = page.map_err(describe)?;
-        keys.extend(
-            page.contents()
-                .iter()
-                .filter_map(|o| o.key().map(str::to_string)),
-        );
+        objects.extend(page.contents().iter().filter_map(|o| {
+            Some(ObjectInfo {
+                key: o.key()?.to_string(),
+                size: o.size().unwrap_or(0).max(0) as u64,
+            })
+        }));
     }
-    Ok(keys)
+    Ok(objects)
+}
+
+/// Every key under `prefix`, at any depth: what deleting a folder removes.
+pub async fn list_keys(
+    client: Client,
+    bucket: String,
+    prefix: String,
+) -> Result<Vec<String>, String> {
+    let objects = list_objects(&client, &bucket, &prefix).await?;
+    Ok(objects.into_iter().map(|o| o.key).collect())
+}
+
+/// Creates the empty "folder/" object S3 consoles use to show a folder.
+pub async fn create_folder(client: Client, bucket: String, key: String) -> Result<(), String> {
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(b""))
+        .send()
+        .await
+        .map_err(describe)?;
+    Ok(())
+}
+
+/// Percent-encodes a key for the CopySource header.
+fn encode_key(key: &str) -> String {
+    let mut encoded = String::with_capacity(key.len());
+    for byte in key.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// Renames objects, which S3 does not support directly: copies each one to
+/// its new key, then deletes the old keys. Progress counts copies.
+pub async fn rename_keys(
+    client: Client,
+    bucket: String,
+    pairs: Vec<(String, String)>,
+    progress: Progress,
+) -> Result<(), String> {
+    progress.set_total(pairs.len() as u64);
+    for (from, to) in &pairs {
+        progress.check()?;
+        client
+            .copy_object()
+            .bucket(&bucket)
+            .key(to)
+            .copy_source(format!("{bucket}/{}", encode_key(from)))
+            .send()
+            .await
+            .map_err(describe)?;
+        progress.add(1);
+    }
+    let old = pairs.into_iter().map(|(from, _)| from).collect();
+    delete_keys(client, bucket, old, Progress::default()).await
 }
 
 /// Deletes the given keys, up to 1000 per request. Progress counts keys.
@@ -481,6 +603,7 @@ mod tests {
             region: var("CUBETA_TEST_REGION"),
             endpoint: var("CUBETA_TEST_ENDPOINT"),
             bucket: var("CUBETA_TEST_BUCKET"),
+            history: Vec::new(),
         }
     }
 
@@ -557,6 +680,7 @@ mod tests {
             bucket.clone(),
             key("folder/big.bin"),
             dest.clone(),
+            false,
             progress.clone(),
         )
         .await
@@ -576,6 +700,7 @@ mod tests {
             bucket.clone(),
             key("folder/big.bin"),
             dest2.clone(),
+            false,
             cancelled,
         )
         .await;
@@ -605,16 +730,81 @@ mod tests {
             .unwrap();
         assert!(uploads.uploads().is_empty(), "multipart upload left behind");
 
+        // Resuming a partial download appends only what is missing.
+        let partial = dir.join("partial.bin");
+        std::fs::write(&partial, &data[..5 * 1024 * 1024]).unwrap();
+        let progress = Progress::default();
+        download(
+            client.clone(),
+            bucket.clone(),
+            key("folder/big.bin"),
+            partial.clone(),
+            true,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            std::fs::read(&partial).unwrap() == data,
+            "resumed data differs"
+        );
+
+        // Recursive listing sees nested objects with their sizes.
+        let mut objects: Vec<(String, u64)> = list_objects(&client, &bucket, &key("folder/"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| (o.key, o.size))
+            .collect();
+        objects.sort();
+        assert_eq!(
+            objects,
+            [
+                (key("folder/big.bin"), data.len() as u64),
+                (key("folder/sub/small.txt"), 4)
+            ]
+        );
+
+        // New folders show up as folders.
+        create_folder(client.clone(), bucket.clone(), key("folder/empty/"))
+            .await
+            .unwrap();
+        let entries = list(&client, &bucket, &key("folder/")).await.unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name == "empty" && e.kind == EntryKind::Dir)
+        );
+
+        // Renaming copies to the new key and removes the old one, also with
+        // characters that need encoding in CopySource.
+        let progress = Progress::default();
+        rename_keys(
+            client.clone(),
+            bucket.clone(),
+            vec![(
+                key("folder/sub/small.txt"),
+                key("folder/sub/ñandú & co+1.txt"),
+            )],
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+        let keys = list_keys(client.clone(), bucket.clone(), key("folder/sub/"))
+            .await
+            .unwrap();
+        assert_eq!(keys, [key("folder/sub/ñandú & co+1.txt")]);
+
         // Deleting the folder removes everything under it.
         let keys = list_keys(client.clone(), bucket.clone(), key("folder/"))
             .await
             .unwrap();
-        assert_eq!(keys.len(), 2);
+        assert_eq!(keys.len(), 3);
         let progress = Progress::default();
         delete_keys(client.clone(), bucket.clone(), keys, progress.clone())
             .await
             .unwrap();
-        assert_eq!(progress.done(), 2);
+        assert_eq!(progress.done(), 3);
         assert!(
             list_keys(client.clone(), bucket.clone(), root.clone())
                 .await

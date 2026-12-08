@@ -33,6 +33,9 @@ pub struct Connection {
     /// If set, the connection opens this bucket and never leaves it.
     #[serde(default)]
     pub bucket: Option<String>,
+    /// Recently visited locations ("s3://bucket/prefix/"), newest first.
+    #[serde(default)]
+    pub history: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -41,6 +44,22 @@ pub struct Config {
     pub connections: Vec<Connection>,
     #[serde(default)]
     pub last_connection: Option<String>,
+    /// Recently visited local folders, newest first.
+    #[serde(default)]
+    pub local_history: Vec<String>,
+    /// Visible columns of each side ("local", "remote"), by id.
+    #[serde(default)]
+    pub columns: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// How many recent locations are kept.
+const HISTORY_SIZE: usize = 15;
+
+/// Puts `location` first in `history`, without duplicates.
+pub fn remember(history: &mut Vec<String>, location: &str) {
+    history.retain(|l| l != location);
+    history.insert(0, location.to_string());
+    history.truncate(HISTORY_SIZE);
 }
 
 fn config_path() -> PathBuf {

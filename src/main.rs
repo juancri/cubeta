@@ -1,5 +1,8 @@
 mod config;
+mod conflicts;
+mod connections;
 mod pane;
+mod plan;
 mod queue;
 mod s3;
 mod window;
@@ -70,4 +73,8 @@ fn setup_actions(app: &adw::Application) {
     app.set_accels_for_action("win.new-connection", &["<Ctrl>n"]);
     app.set_accels_for_action("win.show-hidden", &["<Ctrl>h"]);
     app.set_accels_for_action("win.reload", &["F5", "<Ctrl>r"]);
+    app.set_accels_for_action("win.upload", &["<Ctrl>u"]);
+    app.set_accels_for_action("win.download", &["<Ctrl>d"]);
+    app.set_accels_for_action("win.new-folder", &["<Ctrl><Shift>n"]);
+    app.set_accels_for_action("win.edit-location", &["<Ctrl>l"]);
 }
