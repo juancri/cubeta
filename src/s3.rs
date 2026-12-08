@@ -4,7 +4,8 @@
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::Client;
@@ -15,7 +16,7 @@ use aws_sdk_s3::types::{
     CompletedMultipartUpload, CompletedPart, Delete, ObjectCannedAcl, ObjectIdentifier,
     ServerSideEncryption, StorageClass,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::config::{Connection, Credentials};
 use crate::pane::{Entry, EntryKind};
@@ -215,8 +216,73 @@ impl Progress {
     }
 }
 
+/// What a failed or cancelled transfer leaves behind, so that retrying it
+/// goes on from there. Whoever holds it calls `discard` once the transfer
+/// will not be retried, or the leftovers stay on disk or in the bucket.
+#[derive(Clone, Default)]
+pub struct Partial(Arc<Mutex<Option<Leftover>>>);
+
+enum Leftover {
+    /// The bytes downloaded so far, of the object version with this ETag.
+    Download { tmp: PathBuf, etag: String },
+    /// A multipart upload with some parts sent, of the file as it was then.
+    Upload {
+        bucket: String,
+        key: String,
+        upload_id: String,
+        file_len: u64,
+        modified: Option<SystemTime>,
+    },
+}
+
+impl Partial {
+    /// Whether a retry would go on from where the transfer stopped.
+    pub fn is_resumable(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
+    fn take(&self) -> Option<Leftover> {
+        self.0.lock().unwrap().take()
+    }
+
+    fn set(&self, leftover: Leftover) {
+        *self.0.lock().unwrap() = Some(leftover);
+    }
+
+    /// Deletes the partial file or aborts the multipart upload, whichever
+    /// the transfer left.
+    pub async fn discard(&self, client: Client) {
+        match self.take() {
+            Some(Leftover::Download { tmp, .. }) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+            Some(Leftover::Upload {
+                bucket,
+                key,
+                upload_id,
+                ..
+            }) => abort_upload(&client, &bucket, &key, &upload_id).await,
+            None => {}
+        }
+    }
+}
+
+/// Otherwise the parts already sent stay stored (and billed).
+async fn abort_upload(client: &Client, bucket: &str, key: &str, upload_id: &str) {
+    let _ = client
+        .abort_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .send()
+        .await;
+}
+
 /// Downloads an object to `dest`, writing to a temporary file first so a
-/// failed or cancelled transfer never leaves a truncated file behind.
+/// failed or cancelled transfer never leaves a truncated file in its place.
+/// The temporary file stays in `partial`, and a retry with the same
+/// `partial` downloads only what it is missing, as long as the object has
+/// not changed.
 pub async fn download(
     client: Client,
     bucket: String,
@@ -224,6 +290,7 @@ pub async fn download(
     dest: PathBuf,
     resume: bool,
     progress: Progress,
+    partial: Partial,
 ) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
@@ -233,30 +300,81 @@ pub async fn download(
     if resume {
         return download_rest(client, bucket, key, dest, progress).await;
     }
-    let output = client
-        .get_object()
-        .bucket(bucket)
-        .key(key)
-        .send()
-        .await
-        .map_err(describe)?;
-    progress.set_total(output.content_length().unwrap_or(0).max(0) as u64);
 
     let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".part");
     let tmp = dest.with_file_name(tmp_name);
 
-    let result = async {
-        let mut file = tokio::fs::File::create(&tmp)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut body = output.body;
-        while let Some(chunk) = body.try_next().await.map_err(|e| e.to_string())? {
-            progress.check()?;
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            progress.add(chunk.len() as u64);
+    // Goes on from the bytes already there, if they are of this version.
+    let mut offset = 0;
+    let mut etag = None;
+    if let Some(Leftover::Download {
+        tmp: old,
+        etag: old_etag,
+    }) = partial.take()
+    {
+        let head = match client.head_object().bucket(&bucket).key(&key).send().await {
+            Ok(head) => head,
+            Err(err) => {
+                partial.set(Leftover::Download {
+                    tmp: old,
+                    etag: old_etag,
+                });
+                return Err(describe(err));
+            }
+        };
+        let have = tokio::fs::metadata(&old).await.map(|m| m.len()).ok();
+        let total = head.content_length().unwrap_or(0).max(0) as u64;
+        match have {
+            Some(have) if old == tmp && head.e_tag() == Some(old_etag.as_str()) && have < total => {
+                offset = have;
+                etag = Some(old_etag);
+            }
+            _ => {
+                let _ = tokio::fs::remove_file(&old).await;
+            }
         }
+    }
+
+    let mut request = client.get_object().bucket(&bucket).key(&key);
+    if let Some(etag) = &etag {
+        request = request.range(format!("bytes={offset}-")).if_match(etag);
+    }
+    let output = match request.send().await {
+        Ok(output) => output,
+        Err(err) => {
+            // Keep what is there: the object may still be the same later.
+            if let Some(etag) = etag {
+                partial.set(Leftover::Download { tmp, etag });
+            }
+            return Err(describe(err));
+        }
+    };
+    let etag = output.e_tag().map(str::to_string);
+    let length = output.content_length().unwrap_or(0).max(0) as u64;
+    progress.add(offset);
+    progress.set_total(offset + length);
+
+    let result = async {
+        let mut file = if offset > 0 {
+            tokio::fs::OpenOptions::new().append(true).open(&tmp).await
+        } else {
+            tokio::fs::File::create(&tmp).await
+        }
+        .map_err(|e| e.to_string())?;
+        let mut body = output.body;
+        let copied = async {
+            while let Some(chunk) = body.try_next().await.map_err(|e| e.to_string())? {
+                progress.check()?;
+                file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                progress.add(chunk.len() as u64);
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        // Whatever reached the file stays there, also after an error.
         file.flush().await.map_err(|e| e.to_string())?;
+        copied?;
         tokio::fs::rename(&tmp, &dest)
             .await
             .map_err(|e| e.to_string())
@@ -264,7 +382,12 @@ pub async fn download(
     .await;
 
     if result.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        match etag {
+            Some(etag) if tmp.exists() => partial.set(Leftover::Download { tmp, etag }),
+            _ => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+        }
     }
     result
 }
@@ -447,6 +570,9 @@ macro_rules! with_options {
     }};
 }
 
+/// Uploads a file. Large files go in parts; if that fails or is cancelled
+/// the parts sent stay in `partial`, and a retry with the same `partial`
+/// sends only the rest, as long as the file has not changed.
 pub async fn upload(
     client: Client,
     bucket: String,
@@ -454,14 +580,50 @@ pub async fn upload(
     path: PathBuf,
     options: UploadOptions,
     progress: Progress,
+    partial: Partial,
 ) -> Result<(), String> {
-    let size = tokio::fs::metadata(&path)
+    let metadata = tokio::fs::metadata(&path)
         .await
-        .map_err(|e| e.to_string())?
-        .len();
-    progress.set_total(size);
+        .map_err(|e| e.to_string())?;
+    let size = metadata.len();
+    let modified = metadata.modified().ok();
+    let part_size = PART_SIZE.max(size.div_ceil(MAX_PARTS));
+
+    let resumed = match partial.take() {
+        Some(Leftover::Upload {
+            bucket: old_bucket,
+            key: old_key,
+            upload_id,
+            file_len,
+            modified: old_modified,
+        }) => {
+            let same = old_bucket == bucket
+                && old_key == key
+                && file_len == size
+                && old_modified == modified
+                && size > PART_SIZE;
+            let parts = if same {
+                sent_parts(&client, &bucket, &key, &upload_id, size, part_size).await
+            } else {
+                None
+            };
+            match parts {
+                Some(parts) => Some((upload_id, parts)),
+                None => {
+                    abort_upload(&client, &old_bucket, &old_key, &upload_id).await;
+                    None
+                }
+            }
+        }
+        Some(leftover) => {
+            partial.set(leftover);
+            None
+        }
+        None => None,
+    };
 
     if size <= PART_SIZE {
+        progress.set_total(size);
         let body = ByteStream::from_path(&path)
             .await
             .map_err(|e| e.to_string())?;
@@ -476,24 +638,34 @@ pub async fn upload(
         return Ok(());
     }
 
-    let created = with_options!(client.create_multipart_upload(), &options)
-        .bucket(&bucket)
-        .key(&key)
-        .send()
-        .await
-        .map_err(describe)?;
-    let upload_id = created
-        .upload_id()
-        .ok_or("The server did not start the upload")?
-        .to_string();
+    let (upload_id, mut parts) = match resumed {
+        Some(resumed) => resumed,
+        None => {
+            let created = with_options!(client.create_multipart_upload(), &options)
+                .bucket(&bucket)
+                .key(&key)
+                .send()
+                .await
+                .map_err(describe)?;
+            let upload_id = created
+                .upload_id()
+                .ok_or("The server did not start the upload")?
+                .to_string();
+            (upload_id, Vec::new())
+        }
+    };
+    let sent = (parts.len() as u64 * part_size).min(size);
+    progress.add(sent);
+    progress.set_total(size);
 
-    let part_size = PART_SIZE.max(size.div_ceil(MAX_PARTS));
     let result = async {
         let mut file = tokio::fs::File::open(&path)
             .await
             .map_err(|e| e.to_string())?;
-        let mut parts = Vec::new();
-        for number in 1.. {
+        file.seek(std::io::SeekFrom::Start(sent))
+            .await
+            .map_err(|e| e.to_string())?;
+        for number in parts.len() as i32 + 1.. {
             progress.check()?;
             let mut buffer = Vec::with_capacity(part_size as usize);
             (&mut file)
@@ -541,16 +713,73 @@ pub async fn upload(
     .await;
 
     if result.is_err() {
-        // Otherwise the parts already sent stay stored (and billed).
-        let _ = client
-            .abort_multipart_upload()
-            .bucket(&bucket)
-            .key(&key)
-            .upload_id(&upload_id)
-            .send()
-            .await;
+        partial.set(Leftover::Upload {
+            bucket,
+            key,
+            upload_id,
+            file_len: size,
+            modified,
+        });
     }
     result
+}
+
+/// The parts of an unfinished upload that can be kept: those numbered from 1
+/// on without gaps and of the size they should have. None if the upload is
+/// gone.
+async fn sent_parts(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    size: u64,
+    part_size: u64,
+) -> Option<Vec<CompletedPart>> {
+    let mut listed = Vec::new();
+    let mut marker = None;
+    loop {
+        let output = client
+            .list_parts()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .set_part_number_marker(marker)
+            .send()
+            .await
+            .ok()?;
+        listed.extend(output.parts().iter().map(|part| {
+            (
+                part.part_number().unwrap_or(0),
+                part.size().unwrap_or(0).max(0) as u64,
+                part.e_tag().map(str::to_string),
+            )
+        }));
+        if output.is_truncated() != Some(true) {
+            break;
+        }
+        marker = output.next_part_number_marker().map(str::to_string);
+        if marker.is_none() {
+            break;
+        }
+    }
+    listed.sort_by_key(|(number, _, _)| *number);
+
+    let mut parts = Vec::new();
+    for (number, part_len, etag) in listed {
+        let expected = number as u64;
+        let start = (expected.max(1) - 1) * part_size;
+        let should_be = part_size.min(size.saturating_sub(start));
+        if expected != parts.len() as u64 + 1 || part_len != should_be || etag.is_none() {
+            break;
+        }
+        parts.push(
+            CompletedPart::builder()
+                .part_number(number)
+                .set_e_tag(etag)
+                .build(),
+        );
+    }
+    Some(parts)
 }
 
 /// An object found by a recursive listing.
@@ -763,6 +992,7 @@ mod tests {
             source.clone(),
             UploadOptions::default(),
             progress.clone(),
+            Partial::default(),
         )
         .await
         .unwrap();
@@ -782,6 +1012,7 @@ mod tests {
                 ..Default::default()
             },
             Progress::default(),
+            Partial::default(),
         )
         .await
         .unwrap();
@@ -814,6 +1045,7 @@ mod tests {
             dest.clone(),
             false,
             progress.clone(),
+            Partial::default(),
         )
         .await
         .unwrap();
@@ -827,6 +1059,7 @@ mod tests {
         let cancelled = Progress::default();
         cancelled.cancel();
         let dest2 = dir.join("cancelled.bin");
+        let partial = Partial::default();
         let result = download(
             client.clone(),
             bucket.clone(),
@@ -834,25 +1067,33 @@ mod tests {
             dest2.clone(),
             false,
             cancelled,
+            partial.clone(),
         )
         .await;
         assert!(result.is_err());
         assert!(!dest2.exists());
+        assert!(partial.is_resumable());
+        partial.discard(client.clone()).await;
         assert!(!dir.join("cancelled.bin.part").exists());
 
-        // A cancelled multipart upload is aborted and creates no object.
+        // A cancelled multipart upload, once discarded, is aborted and
+        // creates no object.
+        let partial = Partial::default();
         let cancelled = Progress::default();
         cancelled.cancel();
         let result = upload(
             client.clone(),
             bucket.clone(),
             key("folder/never.bin"),
-            source,
+            source.clone(),
             UploadOptions::default(),
             cancelled,
+            partial.clone(),
         )
         .await;
         assert!(result.is_err());
+        assert!(partial.is_resumable());
+        partial.discard(client.clone()).await;
         let uploads = client
             .list_multipart_uploads()
             .bucket(&bucket)
@@ -861,6 +1102,87 @@ mod tests {
             .await
             .unwrap();
         assert!(uploads.uploads().is_empty(), "multipart upload left behind");
+
+        // An upload stopped after its first part goes on from there, and a
+        // download stopped half way too.
+        let partial = Partial::default();
+        let progress = Progress::default();
+        let stopped = tokio::spawn(upload(
+            client.clone(),
+            bucket.clone(),
+            key("resumed.bin"),
+            source.clone(),
+            UploadOptions::default(),
+            progress.clone(),
+            partial.clone(),
+        ));
+        while progress.done() == 0 {
+            tokio::task::yield_now().await;
+        }
+        progress.cancel();
+        assert!(stopped.await.unwrap().is_err());
+        assert!(partial.is_resumable());
+        let progress = Progress::default();
+        upload(
+            client.clone(),
+            bucket.clone(),
+            key("resumed.bin"),
+            source.clone(),
+            UploadOptions::default(),
+            progress.clone(),
+            partial.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!partial.is_resumable());
+        assert_eq!(progress.done(), data.len() as u64);
+
+        let dest3 = dir.join("resumed.bin");
+        let progress = Progress::default();
+        let stopped = tokio::spawn(download(
+            client.clone(),
+            bucket.clone(),
+            key("resumed.bin"),
+            dest3.clone(),
+            false,
+            progress.clone(),
+            partial.clone(),
+        ));
+        while progress.done() < 1024 * 1024 {
+            tokio::task::yield_now().await;
+        }
+        progress.cancel();
+        assert!(stopped.await.unwrap().is_err());
+        assert!(partial.is_resumable());
+        let kept = std::fs::metadata(dir.join("resumed.bin.part"))
+            .unwrap()
+            .len();
+        assert!(kept > 0);
+        let progress = Progress::default();
+        download(
+            client.clone(),
+            bucket.clone(),
+            key("resumed.bin"),
+            dest3.clone(),
+            false,
+            progress.clone(),
+            partial.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            std::fs::read(&dest3).unwrap() == data,
+            "resumed download differs"
+        );
+        assert!(!dir.join("resumed.bin.part").exists());
+        delete_keys(
+            client.clone(),
+            bucket.clone(),
+            vec![key("resumed.bin")],
+            Progress::default(),
+        )
+        .await
+        .unwrap();
 
         // Resuming a partial download appends only what is missing.
         let partial = dir.join("partial.bin");
@@ -873,6 +1195,7 @@ mod tests {
             partial.clone(),
             true,
             progress.clone(),
+            Partial::default(),
         )
         .await
         .unwrap();
@@ -952,6 +1275,7 @@ mod tests {
             dir.join("downloaded.bin"),
             UploadOptions::default(),
             Progress::default(),
+            Partial::default(),
         )
         .await
         .unwrap();
@@ -998,6 +1322,7 @@ mod tests {
                 path,
                 options.clone(),
                 Progress::default(),
+                Partial::default(),
             )
             .await
             .unwrap();

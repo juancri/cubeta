@@ -55,7 +55,13 @@ fn load_css() {
 
 fn setup_actions(app: &adw::Application) {
     let quit = gio::ActionEntry::builder("quit")
-        .activate(|app: &adw::Application, _, _| app.quit())
+        // Closing the windows, rather than quitting outright, lets them stop
+        // their transfers and clean up first.
+        .activate(|app: &adw::Application, _, _| {
+            for window in app.windows() {
+                window.close();
+            }
+        })
         .build();
     let about = gio::ActionEntry::builder("about")
         .activate(|app: &adw::Application, _, _| {

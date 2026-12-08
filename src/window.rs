@@ -556,9 +556,14 @@ impl Window {
     }
 
     fn on_close_request(self: &Rc<Self>) -> glib::Propagation {
-        let active = self.queue.active_count();
-        if active == 0 || self.force_close.get() {
+        if self.force_close.get() || !self.queue.needs_shut_down() {
             return glib::Propagation::Proceed;
+        }
+        let active = self.queue.active_count();
+        if active == 0 {
+            // Only partial transfers to clean up: nothing to ask about.
+            self.shut_down_and_close();
+            return glib::Propagation::Stop;
         }
         let body = if active == 1 {
             "1 transfer has not finished. It will be cancelled.".to_string()
@@ -567,11 +572,20 @@ impl Window {
         };
         let this = self.clone();
         self.confirm("Stop Transfers?", &body, "_Stop and Close", move || {
-            this.queue.cancel_all();
+            this.shut_down_and_close();
+        });
+        glib::Propagation::Stop
+    }
+
+    /// Stops the queue, cleans up what it left in the bucket and on disk,
+    /// then closes.
+    fn shut_down_and_close(self: &Rc<Self>) {
+        self.window.set_sensitive(false);
+        let this = self.clone();
+        self.queue.shut_down(move || {
             this.force_close.set(true);
             this.window.close();
         });
-        glib::Propagation::Stop
     }
 
     /// Reloads the folder `target` changed, if it is on screen. Reloads are

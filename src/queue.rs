@@ -24,6 +24,8 @@ const MAX_RUNNING: usize = 2;
 const SPEED_WINDOW: Duration = Duration::from_secs(10);
 /// How long a transfer runs before its speed and time left are shown.
 const SPEED_WARMUP: Duration = Duration::from_secs(1);
+/// How long closing waits for each step of cleaning up.
+const SHUT_DOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Recent progress readings of a running operation, to tell its speed.
 #[derive(Default)]
@@ -133,6 +135,8 @@ struct Job {
     target: Target,
     state: RefCell<State>,
     progress: RefCell<s3::Progress>,
+    /// What a failed or cancelled run left, for Retry to go on from.
+    partial: s3::Partial,
     speed: RefCell<SpeedMeter>,
     row: gtk::ListBoxRow,
     bar: gtk::ProgressBar,
@@ -216,6 +220,12 @@ impl Job {
         self.bar.set_visible(!finished || state == State::Done);
         self.retry_button
             .set_visible(matches!(state, State::Failed(_) | State::Cancelled));
+        self.retry_button
+            .set_tooltip_text(Some(if self.partial.is_resumable() {
+                "Resume"
+            } else {
+                "Retry"
+            }));
         self.close_button.set_tooltip_text(Some(if finished {
             "Remove From List"
         } else {
@@ -345,6 +355,47 @@ impl TransferQueue {
         }
     }
 
+    /// Whether stopping now would leave anything to clean up: operations
+    /// still going, or partial transfers kept for a retry.
+    pub fn needs_shut_down(&self) -> bool {
+        self.running.get() > 0
+            || self
+                .jobs
+                .borrow()
+                .iter()
+                .any(|job| job.partial.is_resumable())
+    }
+
+    /// Cancels everything, waits for running operations to stop and throws
+    /// away what partial transfers left behind (temporary files and unfinished
+    /// multipart uploads, which S3 would otherwise keep and bill). Calls
+    /// `done` when finished, or after a while if the server does not answer.
+    pub fn shut_down(self: &Rc<Self>, done: impl FnOnce() + 'static) {
+        self.cancel_all();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let stopped = async {
+                while this.running.get() > 0 {
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                }
+            };
+            let _ = glib::future_with_timeout(SHUT_DOWN_TIMEOUT, stopped).await;
+            let leftovers: Vec<_> = this
+                .jobs
+                .borrow()
+                .iter()
+                .map(|job| (job.client.clone(), job.partial.clone()))
+                .collect();
+            let cleanup = s3::runtime().spawn(async move {
+                for (client, partial) in leftovers {
+                    partial.discard(client).await;
+                }
+            });
+            let _ = glib::future_with_timeout(SHUT_DOWN_TIMEOUT, cleanup).await;
+            done();
+        });
+    }
+
     pub fn add(self: &Rc<Self>, spec: JobSpec) {
         let icon = match spec.operation {
             Operation::Upload { .. } => ("go-up-symbolic", "Upload"),
@@ -435,6 +486,7 @@ impl TransferQueue {
             target: spec.target,
             state: RefCell::new(State::Queued),
             progress: RefCell::new(s3::Progress::default()),
+            partial: s3::Partial::default(),
             speed: RefCell::new(SpeedMeter::default()),
             row,
             bar,
@@ -490,6 +542,11 @@ impl TransferQueue {
     }
 
     fn remove(&self, job: &Rc<Job>) {
+        // It will not be retried, so what it left goes.
+        if job.partial.is_resumable() {
+            let (client, partial) = (job.client.clone(), job.partial.clone());
+            s3::runtime().spawn(async move { partial.discard(client).await });
+        }
         self.list.remove(&job.row);
         self.jobs.borrow_mut().retain(|j| !Rc::ptr_eq(j, job));
         self.update_summary();
@@ -532,6 +589,7 @@ impl TransferQueue {
 
         let client = job.client.clone();
         let progress = job.progress.borrow().clone();
+        let partial = job.partial.clone();
         let task = match job.operation.clone() {
             Operation::Upload {
                 path,
@@ -545,6 +603,7 @@ impl TransferQueue {
                 path,
                 options,
                 progress.clone(),
+                partial,
             )),
             Operation::Download {
                 bucket,
@@ -558,6 +617,7 @@ impl TransferQueue {
                 dest,
                 resume,
                 progress.clone(),
+                partial,
             )),
             Operation::Delete { bucket, keys } => {
                 s3::runtime().spawn(s3::delete_keys(client, bucket, keys, progress.clone()))
