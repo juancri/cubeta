@@ -17,9 +17,25 @@
       <li>Works with custom S3 endpoints</li>
     </ul>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Local files, a bucket and the transfer queue</caption>
+      <image>https://raw.githubusercontent.com/juancri/cubeta/main/data/screenshots/main.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Choosing what to do with files that already exist</caption>
+      <image>https://raw.githubusercontent.com/juancri/cubeta/main/data/screenshots/conflicts.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Uploading with an ACL, storage class and headers</caption>
+      <image>https://raw.githubusercontent.com/juancri/cubeta/main/data/screenshots/upload-options.png</image>
+    </screenshot>
+  </screenshots>
+  <url type="homepage">https://github.com/juancri/cubeta</url>
+  <url type="bugtracker">https://github.com/juancri/cubeta/issues</url>
   <launchable type="desktop-id">io.github.juancri.Cubeta.desktop</launchable>
   <developer id="io.github.juancri">
-    <name>juancri</name>
+    <name>JC Olivares</name>
   </developer>
   <content_rating type="oars-1.1"/>
   <requires>

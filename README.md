@@ -1,20 +1,50 @@
-# Cubeta
+<p align="center">
+  <img src="data/icons/hicolor/128x128/apps/io.github.juancri.Cubeta.png" width="128" height="128" alt="Cubeta logo">
+</p>
 
-A simple two-pane browser for Amazon S3 and S3-compatible storage, built with
-Rust, GTK 4 and libadwaita.
+<h1 align="center">Cubeta</h1>
 
-- Local files on the left, the S3 connection on the right.
-- Double-click a file to upload it (left → right) or download it (right → left)
-  into the folder open on the other side. Double-click a folder to open it.
-- A wizard adds connections using an AWS CLI profile from `~/.aws` or access
-  keys, with an optional region and endpoint for S3-compatible services.
+<p align="center">
+  A two-pane file browser for Amazon S3 and S3-compatible storage, built with
+  Rust, GTK 4 and libadwaita.<br>
+  By <a href="https://github.com/juancri">JC Olivares</a>.
+</p>
+
+![Cubeta: local files on the left, a bucket on the right and the transfer queue below](data/screenshots/main.png)
+
+Your computer is on the left and the S3 connection on the right, as in classic
+FTP clients. Double-click a file, or use the arrows between the panes, to copy
+it to the folder open on the other side.
+
+## Features
+
+- **Connections** with an AWS CLI profile from `~/.aws` or access keys, with an
+  optional region, a custom endpoint for S3-compatible services (MinIO,
+  Cloudflare R2, …) and an optional fixed bucket. A connections manager adds,
+  edits and removes them.
+- **Transfers** of files and whole folders through a queue with progress,
+  cancel and retry. Large files use multipart uploads.
+- **Files that already exist** are listed before transferring, each with its own
+  choice: replace, skip, or resume a partial download.
+- **Upload with options**: ACL, storage class, encryption (SSE-S3 or SSE-KMS),
+  Content-Type, Cache-Control, Content-Disposition, metadata and tags.
+- **File management** on both sides: new folder, rename, delete (local files go
+  to the trash) and open local files.
+- **Columns** for size, date, type, permissions, owner, storage class and ETag,
+  sortable and shown or hidden from the column header menu.
+- **Keyboard friendly**: type to filter, multiple selection, an editable
+  location with recent places, and Tab to switch panes.
+
+| Files that already exist | Upload with options |
+| --- | --- |
+| ![The dialog listing files that already exist in the bucket](data/screenshots/conflicts.png) | ![The Upload With Options dialog](data/screenshots/upload-options.png) |
 
 ## Running
 
-Requires GTK ≥ 4.12 and libadwaita ≥ 1.6.
+Requires Rust, GTK ≥ 4.12 and libadwaita ≥ 1.6.
 
 ```sh
-cargo run
+cargo run --release
 ```
 
 Connections are saved in `~/.config/cubeta/connections.json` (mode 0600).
@@ -23,12 +53,23 @@ Connections are saved in `~/.config/cubeta/connections.json` (mode 0600).
 
 | Keys | Action |
 | --- | --- |
-| Ctrl+N | New connection |
+| Ctrl+U / Ctrl+D | Upload / download the selection |
+| Ctrl+Shift+U | Upload with options |
+| Ctrl+Shift+N | New folder |
+| F2 | Rename |
+| Delete | Delete (remote) or move to trash (local) |
+| Ctrl+L | Edit the location |
+| Ctrl+A | Select all |
+| Tab | Switch between the panes |
+| Type | Filter the list |
 | Ctrl+H | Show hidden files |
 | F5 / Ctrl+R | Reload both panes |
+| Ctrl+N | New connection |
 | Ctrl+W / Ctrl+Q | Close / quit |
 
 ## License
+
+Copyright © 2026 JC Olivares.
 
 Cubeta is free software: you can redistribute it and/or modify it under the
 terms of the GNU General Public License as published by the Free Software

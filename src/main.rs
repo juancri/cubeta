@@ -16,6 +16,9 @@ const APP_ID: &str = "io.github.juancri.Cubeta";
 
 fn main() -> glib::ExitCode {
     glib::set_application_name("Cubeta");
+    // Icons under /io/github/juancri/Cubeta/icons, found by the icon theme
+    // through the application's resource base path.
+    gtk::gio::resources_register_include!("cubeta.gresource").expect("bundled resources");
 
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_startup(|app| {
@@ -59,7 +62,11 @@ fn setup_actions(app: &adw::Application) {
             let dialog = adw::AboutDialog::builder()
                 .application_name("Cubeta")
                 .application_icon(APP_ID)
-                .developer_name("juancri")
+                .developer_name("JC Olivares")
+                .developers(["JC Olivares https://github.com/juancri"])
+                .copyright("© 2026 JC Olivares")
+                .website("https://github.com/juancri/cubeta")
+                .issue_url("https://github.com/juancri/cubeta/issues")
                 .version(env!("CARGO_PKG_VERSION"))
                 .comments("Browse Amazon S3 and S3-compatible storage")
                 .license_type(gtk::License::Gpl30)

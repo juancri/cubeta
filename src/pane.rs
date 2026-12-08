@@ -75,7 +75,7 @@ impl Entry {
     fn icon(&self) -> gio::Icon {
         let name = match self.kind {
             EntryKind::Parent => "go-up-symbolic",
-            EntryKind::Bucket => "folder-remote-symbolic",
+            EntryKind::Bucket => "cubeta-bucket-symbolic",
             EntryKind::Dir => "folder-symbolic",
             EntryKind::File => return gio::content_type_get_symbolic_icon(&self.content_type()),
         };
@@ -964,7 +964,7 @@ fn selected_entries(selection: &gtk::MultiSelection) -> Vec<Entry> {
 
 /// "3 folders, 12 files (1.2 GB) · 2 selected (34 MB)".
 fn summary(selection: &gtk::MultiSelection) -> String {
-    let (mut folders, mut files, mut size) = (0u32, 0u32, 0u64);
+    let (mut buckets, mut folders, mut files, mut size) = (0u32, 0u32, 0u32, 0u64);
     let (mut selected, mut selected_size) = (0u32, 0u64);
     for position in 0..selection.n_items() {
         let Some(object) = selection.item(position) else {
@@ -982,18 +982,22 @@ fn summary(selection: &gtk::MultiSelection) -> String {
                 files += 1;
                 size += entry_size;
             }
-            EntryKind::Dir | EntryKind::Bucket => folders += 1,
+            EntryKind::Dir => folders += 1,
+            EntryKind::Bucket => buckets += 1,
         }
         if selection.is_selected(position) {
             selected += 1;
             selected_size += entry_size;
         }
     }
-    if folders == 0 && files == 0 {
+    if buckets + folders + files == 0 {
         return "Empty folder".to_string();
     }
     let plural = |n: u32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts = Vec::new();
+    if buckets > 0 {
+        parts.push(plural(buckets, "bucket", "buckets"));
+    }
     if folders > 0 {
         parts.push(plural(folders, "folder", "folders"));
     }
@@ -1108,6 +1112,9 @@ fn make_column(column: Column, on_secondary: SecondaryClick) -> gtk::ColumnViewC
         .resizable(true)
         .build();
     if column == Column::Name {
+        // Wide enough for most names; grows with the pane, and the list
+        // scrolls sideways when the pane is narrow.
+        view_column.set_fixed_width(220);
         view_column.set_expand(true);
     } else {
         view_column.set_fixed_width(column.width());

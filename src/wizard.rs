@@ -304,7 +304,7 @@ pub fn present(parent: &impl IsA<gtk::Widget>, on_added: impl Fn(Connection) + '
                                 .title(glib::markup_escape_text(&name))
                                 .activatable(true)
                                 .build();
-                            row.add_prefix(&gtk::Image::from_icon_name("folder-remote-symbolic"));
+                            row.add_prefix(&gtk::Image::from_icon_name("cubeta-bucket-symbolic"));
                             let bucket_row = bucket_row.clone();
                             row.connect_activated(move |_| bucket_row.set_text(&name));
                             buckets_list.append(&row);

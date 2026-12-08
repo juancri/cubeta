@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/juancri/Cubeta/">
+    <file preprocess="xml-stripblanks">icons/scalable/actions/cubeta-bucket-symbolic.svg</file>
+    <file>icons/256x256/apps/io.github.juancri.Cubeta.png</file>
+  </gresource>
+</gresources>

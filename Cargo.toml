@@ -16,3 +16,6 @@ serde_json = "1"
 
 [profile.release]
 lto = true
+
+[build-dependencies]
+glib-build-tools = "0.22"
