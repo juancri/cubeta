@@ -96,6 +96,10 @@ pub enum Operation {
         bucket: String,
         pairs: Vec<(String, String)>,
     },
+    /// Empties a bucket and deletes it.
+    DeleteBucket {
+        bucket: String,
+    },
 }
 
 /// The folder an operation changes, so the window can reload it when it is
@@ -107,6 +111,10 @@ pub enum Target {
         connection: String,
         bucket: String,
         prefix: String,
+    },
+    /// The list of buckets of a connection.
+    Buckets {
+        connection: String,
     },
 }
 
@@ -156,7 +164,7 @@ impl Job {
     fn counts_files(&self) -> bool {
         matches!(
             self.operation,
-            Operation::Delete { .. } | Operation::Rename { .. }
+            Operation::Delete { .. } | Operation::Rename { .. } | Operation::DeleteBucket { .. }
         )
     }
 
@@ -402,6 +410,7 @@ impl TransferQueue {
             Operation::Download { .. } => ("go-down-symbolic", "Download"),
             Operation::Delete { .. } => ("user-trash-symbolic", "Delete"),
             Operation::Rename { .. } => ("document-edit-symbolic", "Rename"),
+            Operation::DeleteBucket { .. } => ("user-trash-symbolic", "Delete Bucket"),
         };
         let image = gtk::Image::builder()
             .icon_name(icon.0)
@@ -624,6 +633,9 @@ impl TransferQueue {
             }
             Operation::Rename { bucket, pairs } => {
                 s3::runtime().spawn(s3::rename_keys(client, bucket, pairs, progress.clone()))
+            }
+            Operation::DeleteBucket { bucket } => {
+                s3::runtime().spawn(s3::delete_bucket(client, bucket, progress.clone()))
             }
         };
 

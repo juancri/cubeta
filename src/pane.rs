@@ -270,6 +270,9 @@ pub struct FilePane {
     info_label: gtk::Label,
     /// The list had the keyboard focus when the spinner replaced it.
     refocus: std::cell::Cell<bool>,
+    /// The row to select when the next folder is shown, such as the
+    /// folder just left by going up.
+    reveal: RefCell<Option<String>>,
     search_bar: gtk::SearchBar,
     view: gtk::ColumnView,
     path_stack: gtk::Stack,
@@ -704,6 +707,7 @@ impl FilePane {
             selection,
             info_label,
             refocus: std::cell::Cell::new(false),
+            reveal: RefCell::new(None),
             search_bar,
             view,
             path_stack,
@@ -808,6 +812,20 @@ impl FilePane {
             .find(|entry| entry.name == name && entry.kind != EntryKind::Parent)
     }
 
+    /// Selects the row named `name`, if there is one, when the next folder
+    /// is shown, and gives it the focus if the list has it.
+    pub fn reveal_next(&self, name: Option<String>) {
+        *self.reveal.borrow_mut() = name;
+    }
+
+    /// The name of the first selected row, the one the keyboard is on.
+    pub fn current_name(&self) -> Option<String> {
+        let position = first_selected(&self.selection)?;
+        let object = self.selection.item(position)?;
+        let entry = entry_of_object(&object);
+        (entry.kind != EntryKind::Parent).then(|| entry.name.clone())
+    }
+
     /// Moves the keyboard focus to the list, selecting the first row if
     /// nothing is selected so there is always a row to act on.
     pub fn focus_list(&self) {
@@ -859,6 +877,7 @@ impl FilePane {
         // Replacing the rows drops the focused one: remember whether the list
         // had the keyboard focus and what was selected, to put them back.
         let had_focus = self.has_focus() | self.refocus.replace(false);
+        let reveal = self.reveal.take();
         let previous = first_selected(&self.selection);
         let previous_names: Vec<String> = if reset_scroll {
             Vec::new()
@@ -878,13 +897,25 @@ impl FilePane {
         self.stack.set_visible_child_name("list");
         let filtering = self.search_bar.is_search_mode();
         show_list_or_no_results(&self.stack, &self.filtered, filtering);
-        if reset_scroll && !objects.is_empty() {
+        let revealed = reveal.and_then(|name| {
+            (0..self.selection.n_items()).find(|&position| {
+                self.selection.item(position).is_some_and(|object| {
+                    let entry = entry_of_object(&object);
+                    entry.name == name && entry.kind != EntryKind::Parent
+                })
+            })
+        });
+        if let Some(position) = revealed {
+            self.selection.select_item(position, true);
+            self.view
+                .scroll_to(position, None, gtk::ListScrollFlags::NONE, None);
+        } else if reset_scroll && !objects.is_empty() {
             self.view
                 .scroll_to(0, None, gtk::ListScrollFlags::NONE, None);
         }
 
         // Keep the rows that are still there selected.
-        let mut reselected = false;
+        let mut reselected = revealed.is_some();
         if !previous_names.is_empty() {
             for position in 0..self.selection.n_items() {
                 let Some(object) = self.selection.item(position) else {
@@ -923,6 +954,7 @@ impl FilePane {
 
     pub fn show_error(&self, title: &str, message: &str) {
         self.refocus.set(false);
+        self.reveal.take();
         self.error_page.set_title(title);
         self.error_page
             .set_description(Some(&glib::markup_escape_text(message)));

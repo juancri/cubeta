@@ -930,6 +930,150 @@ pub async fn delete_keys(
     Ok(())
 }
 
+/// Whether a bucket holds any object at all.
+pub async fn bucket_is_empty(client: Client, bucket: String) -> Result<bool, String> {
+    let output = client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .max_keys(1)
+        .send()
+        .await
+        .map_err(describe)?;
+    Ok(output.contents().is_empty())
+}
+
+/// Every object version and delete marker in a bucket, as (key, version id).
+/// S3 only deletes a versioned bucket once all of them are gone.
+async fn list_versions(client: &Client, bucket: &str) -> Result<Vec<(String, String)>, String> {
+    let mut versions = Vec::new();
+    let (mut key_marker, mut version_marker) = (None, None);
+    loop {
+        let page = client
+            .list_object_versions()
+            .bucket(bucket)
+            .set_key_marker(key_marker)
+            .set_version_id_marker(version_marker)
+            .send()
+            .await
+            .map_err(describe)?;
+        let ids = page
+            .versions()
+            .iter()
+            .map(|v| (v.key(), v.version_id()))
+            .chain(
+                page.delete_markers()
+                    .iter()
+                    .map(|m| (m.key(), m.version_id())),
+            );
+        versions.extend(ids.filter_map(|(key, id)| Some((key?.to_string(), id?.to_string()))));
+        if page.is_truncated() != Some(true) {
+            return Ok(versions);
+        }
+        key_marker = page.next_key_marker().map(str::to_string);
+        version_marker = page.next_version_id_marker().map(str::to_string);
+        if key_marker.is_none() {
+            return Ok(versions);
+        }
+    }
+}
+
+/// Aborts the bucket's unfinished multipart uploads, as far as the server
+/// allows: some keep a bucket from being deleted.
+async fn abort_all_uploads(client: &Client, bucket: &str) {
+    let (mut key_marker, mut upload_marker) = (None, None);
+    loop {
+        let Ok(page) = client
+            .list_multipart_uploads()
+            .bucket(bucket)
+            .set_key_marker(key_marker)
+            .set_upload_id_marker(upload_marker)
+            .send()
+            .await
+        else {
+            return;
+        };
+        for upload in page.uploads() {
+            if let (Some(key), Some(id)) = (upload.key(), upload.upload_id()) {
+                abort_upload(client, bucket, key, id).await;
+            }
+        }
+        key_marker = page.next_key_marker().map(str::to_string);
+        upload_marker = page.next_upload_id_marker().map(str::to_string);
+        if page.is_truncated() != Some(true) || key_marker.is_none() {
+            return;
+        }
+    }
+}
+
+/// Deletes a bucket, emptying it first since S3 refuses to delete a bucket
+/// with anything in it. Progress counts objects, plus one for the bucket.
+pub async fn delete_bucket(
+    client: Client,
+    bucket: String,
+    progress: Progress,
+) -> Result<(), String> {
+    // Not every S3-compatible service lists versions; those that do not
+    // have no versions to delete either.
+    let objects: Vec<(String, Option<String>)> = match list_versions(&client, &bucket).await {
+        Ok(versions) => versions
+            .into_iter()
+            .map(|(key, id)| (key, Some(id)))
+            .collect(),
+        Err(_) => list_objects(&client, &bucket, "")
+            .await?
+            .into_iter()
+            .map(|o| (o.key, None))
+            .collect(),
+    };
+    progress.set_total(objects.len() as u64 + 1);
+
+    for chunk in objects.chunks(1000) {
+        progress.check()?;
+        let ids = chunk
+            .iter()
+            .map(|(key, version)| {
+                ObjectIdentifier::builder()
+                    .key(key)
+                    .set_version_id(version.clone())
+                    .build()
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let delete = Delete::builder()
+            .set_objects(Some(ids))
+            .quiet(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let output = client
+            .delete_objects()
+            .bucket(&bucket)
+            .delete(delete)
+            .send()
+            .await
+            .map_err(describe)?;
+        if let Some(error) = output.errors().first() {
+            let failed = output.errors().len();
+            return Err(format!(
+                "Could not delete {failed} file(s). {}: {}",
+                error.key().unwrap_or_default(),
+                error.message().or(error.code()).unwrap_or("unknown error"),
+            ));
+        }
+        progress.add(chunk.len() as u64);
+    }
+
+    progress.check()?;
+    abort_all_uploads(&client, &bucket).await;
+    client
+        .delete_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .map_err(describe)?;
+    progress.add(1);
+    Ok(())
+}
+
 /// Integration tests against a real S3-compatible server. They are ignored by
 /// default and work under a unique prefix of an existing bucket, which they
 /// leave as they found it:

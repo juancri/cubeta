@@ -92,4 +92,6 @@ fn setup_actions(app: &adw::Application) {
     app.set_accels_for_action("win.download", &["<Ctrl>d"]);
     app.set_accels_for_action("win.new-folder", &["<Ctrl><Shift>n"]);
     app.set_accels_for_action("win.edit-location", &["<Ctrl>l"]);
+    app.set_accels_for_action("win.go-back", &["<Alt>Left"]);
+    app.set_accels_for_action("win.go-up", &["<Alt>Up"]);
 }

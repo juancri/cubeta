@@ -66,6 +66,9 @@ struct Remote {
     bucket_clients: HashMap<String, Client>,
     bucket: Option<String>,
     prefix: String,
+    /// Where Back goes: the bucket and prefix shown before, newest last.
+    /// Each with the row that was selected there, to select it again.
+    back: Vec<(Option<String>, String, Option<String>)>,
     /// Bumped on every navigation so late answers are ignored.
     generation: u64,
 }
@@ -106,6 +109,9 @@ pub struct Window {
     upload_button: gtk::Button,
     download_button: gtk::Button,
     local_dir: RefCell<PathBuf>,
+    /// Where Back goes on the local side, newest last.
+    /// Each with the row that was selected there, to select it again.
+    local_back: RefCell<Vec<(PathBuf, Option<String>)>>,
     show_hidden: Cell<bool>,
     state: RefCell<Remote>,
     config: RefCell<Config>,
@@ -122,6 +128,9 @@ pub struct Window {
     /// Counts background work outside the queue, such as listing folders
     /// before a transfer or a deletion.
     busy: Cell<u32>,
+    /// A deletion is being checked or confirmed, so pressing Delete again
+    /// does not start a second one.
+    deleting: Cell<bool>,
     busy_spinner: adw::Spinner,
     /// Set once the person agreed to close while transfers were active.
     force_close: Cell<bool>,
@@ -262,6 +271,7 @@ impl Window {
             remote,
             upload_button,
             download_button,
+            local_back: RefCell::new(Vec::new()),
             local_dir: RefCell::new(glib::home_dir()),
             show_hidden: Cell::new(false),
             state: RefCell::new(Remote::default()),
@@ -274,6 +284,7 @@ impl Window {
             local_refresh_pending: Cell::new(false),
             remote_refresh_pending: Cell::new(false),
             busy: Cell::new(0),
+            deleting: Cell::new(false),
             busy_spinner,
             force_close: Cell::new(false),
         });
@@ -476,7 +487,7 @@ impl Window {
         });
         pane.add_context_section();
         let this = self.clone();
-        pane.add_context_action("delete", "_Delete", all_items, move |entries| {
+        pane.add_context_action("delete", "_Delete", deletable, move |entries| {
             this.remote_delete(entries)
         });
 
@@ -520,6 +531,22 @@ impl Window {
         add(
             "edit-location",
             Box::new(move || this.pane(this.active.get()).edit_location()),
+        );
+        let this = self.clone();
+        add(
+            "go-back",
+            Box::new(move || match this.active.get() {
+                Side::Local => this.local_back(),
+                Side::Remote => this.remote_back(),
+            }),
+        );
+        let this = self.clone();
+        add(
+            "go-up",
+            Box::new(move || match this.active.get() {
+                Side::Local => this.local_up(),
+                Side::Remote => this.remote_up(),
+            }),
         );
         let this = self.clone();
         add(
@@ -571,7 +598,7 @@ impl Window {
             format!("{active} transfers have not finished. They will be cancelled.")
         };
         let this = self.clone();
-        self.confirm("Stop Transfers?", &body, "_Stop and Close", move || {
+        let _ = self.confirm("Stop Transfers?", &body, "_Stop and Close", move || {
             this.shut_down_and_close();
         });
         glib::Propagation::Stop
@@ -607,6 +634,15 @@ impl Window {
                 let showing = state.conn.as_ref().is_some_and(|c| c.id == *connection)
                     && state.bucket.as_ref() == Some(bucket)
                     && state.prefix == *prefix;
+                if !showing {
+                    return;
+                }
+                Side::Remote
+            }
+            Target::Buckets { connection } => {
+                let state = self.state.borrow();
+                let showing = state.conn.as_ref().is_some_and(|c| c.id == *connection)
+                    && state.bucket.is_none();
                 if !showing {
                     return;
                 }
@@ -670,7 +706,13 @@ impl Window {
         dialog.present(Some(&self.window));
     }
 
-    fn confirm(&self, heading: &str, body: &str, verb: &str, on_confirm: impl FnOnce() + 'static) {
+    fn confirm(
+        &self,
+        heading: &str,
+        body: &str,
+        verb: &str,
+        on_confirm: impl FnOnce() + 'static,
+    ) -> adw::AlertDialog {
         let dialog = adw::AlertDialog::new(Some(heading), Some(body));
         dialog.add_responses(&[("cancel", "_Cancel"), ("confirm", verb)]);
         dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
@@ -685,6 +727,65 @@ impl Window {
             }
         });
         dialog.present(Some(&self.window));
+        dialog
+    }
+
+    /// Like `confirm`, for what cannot be undone and is costly to lose: the
+    /// confirm button only works once `expected` is typed.
+    fn confirm_typed(
+        &self,
+        heading: &str,
+        body: &str,
+        expected: &str,
+        verb: &str,
+        on_confirm: impl FnOnce() + 'static,
+    ) -> adw::AlertDialog {
+        let entry = gtk::Entry::builder().placeholder_text(expected).build();
+        let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+        dialog.set_extra_child(Some(&entry));
+        dialog.add_responses(&[("cancel", "_Cancel"), ("confirm", verb)]);
+        dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+        dialog.set_response_enabled("confirm", false);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+
+        let matches = {
+            let expected = expected.to_string();
+            move |entry: &gtk::Entry| entry.text() == expected
+        };
+        let on_confirm = Rc::new(RefCell::new(Some(on_confirm)));
+        {
+            let dialog = dialog.clone();
+            let matches = matches.clone();
+            entry.connect_changed(move |entry| {
+                dialog.set_response_enabled("confirm", matches(entry));
+            });
+        }
+        {
+            // Enter confirms once the text matches; it never cancels.
+            let dialog = dialog.clone();
+            let on_confirm = on_confirm.clone();
+            entry.connect_activate(move |entry| {
+                if matches(entry)
+                    && let Some(f) = on_confirm.borrow_mut().take()
+                {
+                    f();
+                    dialog.close();
+                }
+            });
+        }
+        dialog.connect_response(None, move |_, response| {
+            if response == "confirm"
+                && let Some(f) = on_confirm.borrow_mut().take()
+            {
+                f();
+            }
+        });
+        dialog.present(Some(&self.window));
+        glib::idle_add_local_once(move || {
+            entry.grab_focus();
+        });
+        dialog
     }
 
     /// Asks for a file or folder name. `taken` says whether a name is
@@ -801,13 +902,33 @@ impl Window {
     }
 
     fn local_cd(&self, path: PathBuf) {
+        self.local_cd_revealing(path, None);
+    }
+
+    /// Opens a local folder and selects the row named `reveal` in it.
+    fn local_cd_revealing(&self, path: PathBuf, reveal: Option<String>) {
         {
             let mut config = self.config.borrow_mut();
             config::remember(&mut config.local_history, &path.to_string_lossy());
             let _ = config.save();
             self.local.set_history(&config.local_history);
         }
+        let previous = self.local_dir.replace(path);
+        if previous != *self.local_dir.borrow() {
+            let selected = self.local.current_name();
+            self.local_back.borrow_mut().push((previous, selected));
+        }
+        self.local.reveal_next(reveal);
+        self.load_local();
+    }
+
+    /// Goes back to the folder shown before.
+    fn local_back(&self) {
+        let Some((path, selected)) = self.local_back.borrow_mut().pop() else {
+            return;
+        };
         *self.local_dir.borrow_mut() = path;
+        self.local.reveal_next(selected);
         self.load_local();
     }
 
@@ -891,10 +1012,15 @@ impl Window {
         });
     }
 
+    /// Opens the parent folder, with the folder just left selected.
     fn local_up(&self) {
-        let parent = self.local_dir.borrow().parent().map(Path::to_path_buf);
+        let (parent, name) = {
+            let dir = self.local_dir.borrow();
+            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+            (dir.parent().map(Path::to_path_buf), name)
+        };
         if let Some(parent) = parent {
-            self.local_cd(parent);
+            self.local_cd_revealing(parent, name);
         }
     }
 
@@ -1103,12 +1229,13 @@ impl Window {
             state.conn = Some(conn.clone());
             state.client = None;
             state.bucket_clients.clear();
+            state.back.clear();
         }
         self.open_action.set_state(&id.to_variant());
         self.title.set_subtitle(&conn.name);
         self.remote.heading.set_label(&conn.name);
         self.remote.set_history(&conn.history);
-        self.remote_open(conn.bucket, String::new());
+        self.remote_open_with(conn.bucket, String::new(), false);
     }
 
     fn show_no_connection(&self) {
@@ -1247,7 +1374,36 @@ impl Window {
         self.remote.set_history(&history);
     }
 
+    /// Navigates to a remote location, which Back can return from.
     fn remote_open(self: &Rc<Self>, bucket: Option<String>, prefix: String) {
+        self.remote_open_revealing(bucket, prefix, None);
+    }
+
+    /// Like `remote_open`, and selects the row named `reveal` there.
+    fn remote_open_revealing(
+        self: &Rc<Self>,
+        bucket: Option<String>,
+        prefix: String,
+        reveal: Option<String>,
+    ) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.bucket != bucket || state.prefix != prefix {
+                let selected = self.remote.current_name();
+                let previous = (state.bucket.clone(), state.prefix.clone(), selected);
+                state.back.push(previous);
+            }
+        }
+        self.remote.reveal_next(reveal);
+        self.remote_open_with(bucket, prefix, false);
+    }
+
+    /// Goes back to the remote location shown before.
+    fn remote_back(self: &Rc<Self>) {
+        let Some((bucket, prefix, selected)) = self.state.borrow_mut().back.pop() else {
+            return;
+        };
+        self.remote.reveal_next(selected);
         self.remote_open_with(bucket, prefix, false);
     }
 
@@ -1365,15 +1521,16 @@ impl Window {
             let fixed = state.conn.as_ref().is_some_and(|c| c.bucket.is_some());
             (state.bucket.clone(), state.prefix.clone(), fixed)
         };
+        // The folder or bucket just left is selected in its parent.
         if !prefix.is_empty() {
             let trimmed = prefix.trim_end_matches('/');
-            let parent = match trimmed.rfind('/') {
-                Some(index) => trimmed[..=index].to_string(),
-                None => String::new(),
+            let (parent, name) = match trimmed.rfind('/') {
+                Some(index) => (&trimmed[..=index], &trimmed[index + 1..]),
+                None => ("", trimmed),
             };
-            self.remote_open(bucket, parent);
+            self.remote_open_revealing(bucket, parent.to_string(), Some(name.to_string()));
         } else if bucket.is_some() && !fixed_bucket {
-            self.remote_open(None, String::new());
+            self.remote_open_revealing(None, String::new(), bucket);
         }
     }
 
@@ -1623,9 +1780,14 @@ impl Window {
     }
 
     fn remote_delete(self: &Rc<Self>, entries: Vec<Entry>) {
+        if self.deleting.get() {
+            return;
+        }
+        if self.state.borrow().bucket.is_none() {
+            self.delete_buckets(entries);
+            return;
+        }
         let entries: Vec<Entry> = entries.into_iter().filter(Entry::is_item).collect();
-        // At the bucket list there is nothing to delete: Cubeta does not
-        // delete buckets.
         let Some(location) = self.remote_location() else {
             return;
         };
@@ -1634,6 +1796,7 @@ impl Window {
         }
         // List what folders hold first, so the confirmation can say how
         // much will be deleted.
+        self.deleting.set(true);
         self.set_busy(1);
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -1667,6 +1830,7 @@ impl Window {
             let keys = match listed {
                 Ok(keys) => keys,
                 Err(error) => {
+                    this.deleting.set(false);
                     this.alert("Could Not Delete", &error);
                     return;
                 }
@@ -1712,7 +1876,7 @@ impl Window {
                 ),
             };
             let queue = this.queue.clone();
-            this.confirm(&heading, &body, "_Delete", move || {
+            let dialog = this.confirm(&heading, &body, "_Delete", move || {
                 for (entry, keys) in entries.into_iter().zip(keys) {
                     let mut detail = format!("s3://{bucket}/{prefix}{}", entry.name);
                     if !entry.is_file() {
@@ -1734,6 +1898,120 @@ impl Window {
                     });
                 }
             });
+            dialog.connect_closed(move |_| this.deleting.set(false));
+        });
+    }
+
+    /// Deletes buckets from the bucket list, with everything in them. Checks
+    /// first whether they hold anything, so the confirmation can say so.
+    fn delete_buckets(self: &Rc<Self>, entries: Vec<Entry>) {
+        let names: Vec<String> = entries
+            .into_iter()
+            .filter(|e| e.kind == EntryKind::Bucket)
+            .map(|e| e.name)
+            .collect();
+        let (connection, base) = {
+            let state = self.state.borrow();
+            let (Some(conn), Some(client)) = (state.conn.as_ref(), state.client.clone()) else {
+                return;
+            };
+            (conn.clone(), client)
+        };
+        if names.is_empty() {
+            return;
+        }
+
+        self.deleting.set(true);
+        self.set_busy(1);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let task = {
+                let (names, conn) = (names.clone(), connection.clone());
+                s3::runtime().spawn(async move {
+                    let mut found = Vec::new();
+                    for name in names {
+                        let client = s3::bucket_client(&base, &conn, &name).await;
+                        let empty = s3::bucket_is_empty(client.clone(), name.clone()).await?;
+                        found.push((name, client, empty));
+                    }
+                    Ok::<_, String>(found)
+                })
+            };
+            let checked = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            this.set_busy(-1);
+            let buckets = match checked {
+                Ok(buckets) => buckets,
+                Err(error) => {
+                    this.deleting.set(false);
+                    this.alert("Could Not Delete", &error);
+                    return;
+                }
+            };
+
+            // Buckets with files in them only go once their name, or for
+            // several buckets a phrase, is typed.
+            let full: Vec<&str> = buckets
+                .iter()
+                .filter(|(_, _, empty)| !empty)
+                .map(|(name, _, _)| name.as_str())
+                .collect();
+            let (heading, body, expected) = match (buckets.as_slice(), full.as_slice()) {
+                ([(name, _, _)], []) => (
+                    "Delete Bucket?".to_string(),
+                    format!("The empty bucket “{name}” will be permanently deleted."),
+                    None,
+                ),
+                ([(name, _, _)], _) => (
+                    "Delete Bucket?".to_string(),
+                    format!(
+                        "“{name}” and every file in it, including any older versions, will be \
+                         permanently deleted.\n\nType the bucket name to confirm."
+                    ),
+                    Some(name.clone()),
+                ),
+                (_, []) => (
+                    format!("Delete {} Buckets?", buckets.len()),
+                    format!(
+                        "The {} selected buckets are empty and will be permanently deleted.",
+                        buckets.len()
+                    ),
+                    None,
+                ),
+                (_, full) => (
+                    format!("Delete {} Buckets?", buckets.len()),
+                    format!(
+                        "The selected buckets will be permanently deleted, with every file in \
+                         them, including any older versions. These are not empty: {}.\n\n\
+                         Type “permanently delete” to confirm.",
+                        full.iter()
+                            .map(|name| format!("“{name}”"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Some("permanently delete".to_string()),
+                ),
+            };
+            let queue = this.queue.clone();
+            let delete = move || {
+                for (name, client, _) in buckets {
+                    queue.add(JobSpec {
+                        client,
+                        detail: format!("s3://{name}"),
+                        operation: Operation::DeleteBucket {
+                            bucket: name.clone(),
+                        },
+                        name,
+                        target: Target::Buckets {
+                            connection: connection.id.clone(),
+                        },
+                    });
+                }
+            };
+            let dialog = match expected {
+                Some(expected) => this.confirm_typed(&heading, &body, &expected, "_Delete", delete),
+                None => this.confirm(&heading, &body, "_Delete", delete),
+            };
+            dialog.connect_closed(move |_| this.deleting.set(false));
         });
     }
 }
@@ -1743,6 +2021,12 @@ const DELETE_KEYS: &[gtk::gdk::Key] = &[gtk::gdk::Key::Delete, gtk::gdk::Key::KP
 /// Files and folders only, and at least one.
 fn all_items(entries: &[Entry]) -> bool {
     !entries.is_empty() && entries.iter().all(Entry::is_item)
+}
+
+/// Files and folders, or buckets at the bucket list.
+fn deletable(entries: &[Entry]) -> bool {
+    all_items(entries)
+        || (!entries.is_empty() && entries.iter().all(|e| e.kind == EntryKind::Bucket))
 }
 
 fn single_item(entries: &[Entry]) -> bool {
