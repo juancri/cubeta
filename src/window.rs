@@ -740,9 +740,24 @@ impl Window {
         verb: &str,
         on_confirm: impl FnOnce() + 'static,
     ) -> adw::AlertDialog {
+        // The dialog's own body cannot be selected: the text goes in a
+        // selectable label instead, so the name can be copied and pasted.
+        let message = gtk::Label::builder()
+            .label(body)
+            .selectable(true)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .justify(gtk::Justification::Center)
+            .build();
         let entry = gtk::Entry::builder().placeholder_text(expected).build();
-        let dialog = adw::AlertDialog::new(Some(heading), Some(body));
-        dialog.set_extra_child(Some(&entry));
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .build();
+        content.append(&message);
+        content.append(&entry);
+        let dialog = adw::AlertDialog::new(Some(heading), None);
+        dialog.set_extra_child(Some(&content));
         dialog.add_responses(&[("cancel", "_Cancel"), ("confirm", verb)]);
         dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
         dialog.set_response_enabled("confirm", false);
