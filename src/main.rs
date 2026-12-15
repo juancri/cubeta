@@ -1,6 +1,7 @@
 mod config;
 mod conflicts;
 mod connections;
+mod details;
 mod pane;
 mod plan;
 mod queue;

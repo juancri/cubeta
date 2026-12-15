@@ -6,12 +6,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use adw::prelude::*;
 use aws_sdk_s3::Client;
 use gtk::glib;
 
+use crate::details::{self, Facts};
 use crate::s3;
 
 type FinishedHandler = Box<dyn Fn(&Target)>;
@@ -69,6 +70,15 @@ fn format_duration(seconds: u64) -> String {
         format!("{m}:{s:02}")
     } else {
         format!("{s} s")
+    }
+}
+
+/// "0.4 s" for short runs, as format_duration otherwise.
+fn format_elapsed(elapsed: Duration) -> String {
+    if elapsed < Duration::from_secs(10) {
+        format!("{:.1} s", elapsed.as_secs_f64())
+    } else {
+        format_duration(elapsed.as_secs())
     }
 }
 
@@ -141,6 +151,17 @@ struct Job {
     client: Client,
     operation: Operation,
     target: Target,
+    name: String,
+    detail: String,
+    /// Kept across retries, unlike the progress.
+    log: s3::Log,
+    queued_at: SystemTime,
+    started_at: Cell<Option<SystemTime>>,
+    started: Cell<Option<Instant>>,
+    finished_at: Cell<Option<SystemTime>>,
+    /// How long the last run took.
+    elapsed: Cell<Option<Duration>>,
+    attempts: Cell<u32>,
     state: RefCell<State>,
     progress: RefCell<s3::Progress>,
     /// What a failed or cancelled run left, for Retry to go on from.
@@ -166,6 +187,124 @@ impl Job {
             self.operation,
             Operation::Delete { .. } | Operation::Rename { .. } | Operation::DeleteBucket { .. }
         )
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.operation {
+            Operation::Upload { .. } => "Upload",
+            Operation::Download { .. } => "Download",
+            Operation::Delete { .. } => "Delete",
+            Operation::Rename { .. } => "Rename",
+            Operation::DeleteBucket { .. } => "Delete Bucket",
+        }
+    }
+
+    /// What the details window shows about the job.
+    fn facts(&self) -> Facts {
+        let mut facts: Facts = vec![("Operation", self.kind().to_string())];
+        let count = |n: usize| format!("{n} object(s)");
+        match &self.operation {
+            Operation::Upload {
+                path,
+                bucket,
+                key,
+                options,
+            } => {
+                facts.push(("From", path.display().to_string()));
+                facts.push(("To", format!("s3://{bucket}/{key}")));
+                facts.push((
+                    "Options",
+                    options
+                        .describe()
+                        .unwrap_or_else(|| "Bucket defaults".to_string()),
+                ));
+            }
+            Operation::Download {
+                bucket,
+                key,
+                dest,
+                resume,
+            } => {
+                facts.push(("From", format!("s3://{bucket}/{key}")));
+                facts.push(("To", dest.display().to_string()));
+                if *resume {
+                    facts.push(("Mode", "Append to the existing file".to_string()));
+                }
+            }
+            Operation::Delete { bucket, keys } => {
+                facts.push(("Location", self.detail.clone()));
+                facts.push(("Bucket", bucket.clone()));
+                facts.push(("Objects", count(keys.len())));
+            }
+            Operation::Rename { bucket, pairs } => {
+                facts.push(("Location", self.detail.clone()));
+                facts.push(("Bucket", bucket.clone()));
+                facts.push(("Objects", count(pairs.len())));
+            }
+            Operation::DeleteBucket { bucket } => {
+                facts.push(("Bucket", bucket.clone()));
+            }
+        }
+
+        let state = self.state.borrow().clone();
+        let progress = self.progress.borrow();
+        let (done, total) = (progress.done(), progress.total());
+        facts.push((
+            "Status",
+            match &state {
+                State::Queued => "Queued".to_string(),
+                State::Running if progress.is_cancelled() => "Cancelling".to_string(),
+                State::Running => "Running".to_string(),
+                State::Done => "Done".to_string(),
+                State::Failed(_) => "Failed".to_string(),
+                State::Cancelled => "Cancelled".to_string(),
+            },
+        ));
+        if let State::Failed(error) = &state {
+            facts.push(("Error", error.clone()));
+        }
+        if total > 0 {
+            let percent = done as f64 * 100.0 / total as f64;
+            let amount = if self.counts_files() {
+                format!("{done} of {total} files")
+            } else {
+                format!(
+                    "{} of {}",
+                    glib::format_size(done),
+                    glib::format_size(total)
+                )
+            };
+            facts.push(("Progress", format!("{amount} ({percent:.0}%)")));
+        }
+        if state == State::Running && !self.rate.label().is_empty() {
+            facts.push(("Speed", self.rate.label().to_string()));
+        }
+
+        facts.push(("Queued", details::format_time(self.queued_at)));
+        if let Some(started) = self.started_at.get() {
+            facts.push(("Started", details::format_time(started)));
+        }
+        if let Some(finished) = self.finished_at.get() {
+            facts.push(("Finished", details::format_time(finished)));
+        }
+        let elapsed = match (&state, self.started.get()) {
+            (State::Running, Some(started)) => Some(started.elapsed()),
+            _ => self.elapsed.get(),
+        };
+        if let Some(elapsed) = elapsed {
+            facts.push(("Duration", format_elapsed(elapsed)));
+            if state == State::Done && !self.counts_files() && elapsed.as_secs_f64() > 0.0 {
+                let speed = done as f64 / elapsed.as_secs_f64();
+                facts.push((
+                    "Average Speed",
+                    format!("{}/s", glib::format_size(speed as u64)),
+                ));
+            }
+        }
+        if self.attempts.get() > 1 {
+            facts.push(("Attempts", self.attempts.get().to_string()));
+        }
+        facts
     }
 
     /// Brings the row in line with the job's state and progress.
@@ -301,6 +440,7 @@ impl TransferQueue {
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .show_separators(true)
+            .activate_on_single_click(false)
             .build();
         list.set_placeholder(Some(
             &gtk::Label::builder()
@@ -339,6 +479,20 @@ impl TransferQueue {
         queue
             .clear_button
             .connect_clicked(move |_| this.clear_finished());
+        // Double-clicking a row shows its details.
+        let this = Rc::downgrade(&queue);
+        queue.list.connect_row_activated(move |_, row| {
+            let Some(this) = this.upgrade() else { return };
+            let job = this
+                .jobs
+                .borrow()
+                .iter()
+                .find(|job| job.row == *row)
+                .cloned();
+            if let Some(job) = job {
+                show_details(&job);
+            }
+        });
         queue.update_summary();
         queue
     }
@@ -460,6 +614,12 @@ impl TransferQueue {
         progress_box.append(&status_line);
         progress_box.append(&bar);
 
+        let details_button = gtk::Button::builder()
+            .icon_name("dialog-information-symbolic")
+            .tooltip_text("Details")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat", "circular"])
+            .build();
         let retry_button = gtk::Button::builder()
             .icon_name("view-refresh-symbolic")
             .tooltip_text("Retry")
@@ -482,19 +642,28 @@ impl TransferQueue {
         content.append(&image);
         content.append(&names);
         content.append(&progress_box);
+        content.append(&details_button);
         content.append(&retry_button);
         content.append(&close_button);
-        let row = gtk::ListBoxRow::builder()
-            .child(&content)
-            .activatable(false)
-            .build();
+        let row = gtk::ListBoxRow::builder().child(&content).build();
 
+        let log = s3::Log::default();
+        log.info(format!("Queued: {}", spec.detail));
         let job = Rc::new(Job {
             client: spec.client,
             operation: spec.operation,
             target: spec.target,
+            name: spec.name,
+            detail: spec.detail,
+            progress: RefCell::new(s3::Progress::with_log(log.clone())),
+            log,
+            queued_at: SystemTime::now(),
+            started_at: Cell::new(None),
+            started: Cell::new(None),
+            finished_at: Cell::new(None),
+            elapsed: Cell::new(None),
+            attempts: Cell::new(0),
             state: RefCell::new(State::Queued),
-            progress: RefCell::new(s3::Progress::default()),
             partial: s3::Partial::default(),
             speed: RefCell::new(SpeedMeter::default()),
             row,
@@ -520,10 +689,18 @@ impl TransferQueue {
         let weak = Rc::downgrade(&job);
         job.retry_button.connect_clicked(move |_| {
             if let Some(job) = weak.upgrade() {
-                *job.progress.borrow_mut() = s3::Progress::default();
+                job.log.info("Queued again");
+                *job.progress.borrow_mut() = s3::Progress::with_log(job.log.clone());
                 *job.state.borrow_mut() = State::Queued;
                 job.update_row();
                 this.pump();
+            }
+        });
+
+        let weak = Rc::downgrade(&job);
+        details_button.connect_clicked(move |_| {
+            if let Some(job) = weak.upgrade() {
+                show_details(&job);
             }
         });
 
@@ -537,12 +714,14 @@ impl TransferQueue {
         let state = job.state.borrow().clone();
         match state {
             State::Queued => {
+                job.log.info("Cancelled before it started");
                 *job.state.borrow_mut() = State::Cancelled;
                 job.update_row();
                 self.update_summary();
             }
             // The operation stops at its next chunk and reports back.
             State::Running => {
+                job.log.info("Cancelling…");
                 job.progress.borrow().cancel();
                 job.update_row();
             }
@@ -590,6 +769,17 @@ impl TransferQueue {
     }
 
     fn start(self: &Rc<Self>, job: Rc<Job>) {
+        let attempt = job.attempts.get() + 1;
+        job.attempts.set(attempt);
+        job.log.info(match attempt {
+            1 => "Started".to_string(),
+            n if job.partial.is_resumable() => format!("Resuming (attempt {n})"),
+            n => format!("Retrying (attempt {n})"),
+        });
+        job.started_at.set(Some(SystemTime::now()));
+        job.started.set(Some(Instant::now()));
+        job.finished_at.set(None);
+        job.elapsed.set(None);
         *job.state.borrow_mut() = State::Running;
         job.speed.borrow_mut().reset();
         self.running.set(self.running.get() + 1);
@@ -648,6 +838,15 @@ impl TransferQueue {
                 Err(_) if progress.is_cancelled() => State::Cancelled,
                 Err(error) => State::Failed(error),
             };
+            let elapsed = job.started.get().map(|s| s.elapsed()).unwrap_or_default();
+            job.elapsed.set(Some(elapsed));
+            job.finished_at.set(Some(SystemTime::now()));
+            match &*job.state.borrow() {
+                State::Done => job.log.info(format!("Done in {}", format_elapsed(elapsed))),
+                State::Cancelled => job.log.info("Cancelled"),
+                State::Failed(error) => job.log.error(format!("Failed: {error}")),
+                _ => {}
+            }
             job.update_row();
             if let Some(on_finished) = this.on_finished.borrow().as_ref() {
                 on_finished(&job.target);
@@ -699,4 +898,17 @@ impl TransferQueue {
         self.summary.set_label(&parts.join(" · "));
         self.clear_button.set_sensitive(cleanable > 0);
     }
+}
+
+/// Opens the details window of a job. It follows the job while the job is in
+/// the queue.
+fn show_details(job: &Rc<Job>) {
+    let weak = Rc::downgrade(job);
+    details::present(
+        &job.row,
+        &job.name,
+        &job.detail,
+        move || weak.upgrade().map(|job| job.facts()),
+        job.log.clone(),
+    );
 }

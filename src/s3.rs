@@ -1,6 +1,7 @@
 //! S3 operations. Everything here runs on the Tokio runtime, never on the
 //! GTK main thread.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,6 +17,7 @@ use aws_sdk_s3::types::{
     CompletedMultipartUpload, CompletedPart, Delete, ObjectCannedAcl, ObjectIdentifier,
     ServerSideEncryption, StorageClass,
 };
+use gtk::glib;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::config::{Connection, Credentials};
@@ -171,15 +173,89 @@ const PART_SIZE: u64 = 8 * 1024 * 1024;
 /// S3 accepts at most this many parts per upload.
 const MAX_PARTS: u64 = 10_000;
 
+/// How many lines an operation's log keeps. Older lines go first.
+const LOG_LIMIT: usize = 10_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Error,
+}
+
+#[derive(Clone)]
+pub struct LogLine {
+    pub time: SystemTime,
+    pub level: LogLevel,
+    pub text: String,
+}
+
+#[derive(Default)]
+struct LogLines {
+    lines: VecDeque<LogLine>,
+    /// Lines dropped from the front to stay within LOG_LIMIT.
+    dropped: u64,
+}
+
+/// What an operation did, step by step, for its details window. Shared
+/// between the queue and the operation, across retries.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<LogLines>>);
+
+impl Log {
+    pub fn info(&self, text: impl Into<String>) {
+        self.push(LogLevel::Info, text.into());
+    }
+
+    pub fn error(&self, text: impl Into<String>) {
+        self.push(LogLevel::Error, text.into());
+    }
+
+    fn push(&self, level: LogLevel, text: String) {
+        let mut log = self.0.lock().unwrap();
+        if log.lines.len() == LOG_LIMIT {
+            log.lines.pop_front();
+            log.dropped += 1;
+        }
+        log.lines.push_back(LogLine {
+            time: SystemTime::now(),
+            level,
+            text,
+        });
+    }
+
+    /// The lines from number `from` on, counting every line ever written,
+    /// and the number of the first one returned: higher than `from` when
+    /// lines in between were dropped.
+    pub fn since(&self, from: u64) -> (u64, Vec<LogLine>) {
+        let log = self.0.lock().unwrap();
+        let first = from.max(log.dropped);
+        let skip = (first - log.dropped) as usize;
+        (first, log.lines.iter().skip(skip).cloned().collect())
+    }
+}
+
 /// Shared between a running operation and the queue that shows it.
 #[derive(Clone, Default)]
 pub struct Progress {
     done: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    log: Log,
 }
 
 impl Progress {
+    /// A fresh progress that writes to `log`.
+    pub fn with_log(log: Log) -> Self {
+        Self {
+            log,
+            ..Self::default()
+        }
+    }
+
+    pub fn log(&self) -> &Log {
+        &self.log
+    }
+
     pub fn done(&self) -> u64 {
         self.done.load(Ordering::Relaxed)
     }
@@ -297,6 +373,11 @@ pub async fn download(
             .await
             .map_err(|e| e.to_string())?;
     }
+    let log = progress.log().clone();
+    log.info(format!(
+        "Downloading s3://{bucket}/{key} to {}",
+        dest.display()
+    ));
     if resume {
         return download_rest(client, bucket, key, dest, progress).await;
     }
@@ -327,10 +408,16 @@ pub async fn download(
         let total = head.content_length().unwrap_or(0).max(0) as u64;
         match have {
             Some(have) if old == tmp && head.e_tag() == Some(old_etag.as_str()) && have < total => {
+                log.info(format!(
+                    "Resuming: {} of {} already downloaded",
+                    glib::format_size(have),
+                    glib::format_size(total)
+                ));
                 offset = have;
                 etag = Some(old_etag);
             }
             _ => {
+                log.info("The object or the partial file changed: starting over");
                 let _ = tokio::fs::remove_file(&old).await;
             }
         }
@@ -352,6 +439,14 @@ pub async fn download(
     };
     let etag = output.e_tag().map(str::to_string);
     let length = output.content_length().unwrap_or(0).max(0) as u64;
+    log.info(format!(
+        "Receiving {}{} into {}",
+        glib::format_size(length),
+        etag.as_deref()
+            .map(|e| format!(", ETag {}", e.trim_matches('"')))
+            .unwrap_or_default(),
+        tmp.display()
+    ));
     progress.add(offset);
     progress.set_total(offset + length);
 
@@ -381,13 +476,21 @@ pub async fn download(
     }
     .await;
 
-    if result.is_err() {
-        match etag {
-            Some(etag) if tmp.exists() => partial.set(Leftover::Download { tmp, etag }),
+    match &result {
+        Ok(()) => log.info(format!("Saved as {}", dest.display())),
+        Err(_) => match etag {
+            Some(etag) if tmp.exists() => {
+                log.info(format!(
+                    "Kept the {} received in {}, for a retry to resume",
+                    glib::format_size(progress.done()),
+                    tmp.display()
+                ));
+                partial.set(Leftover::Download { tmp, etag });
+            }
             _ => {
                 let _ = tokio::fs::remove_file(&tmp).await;
             }
-        }
+        },
     }
     result
 }
@@ -418,8 +521,19 @@ async fn download_rest(
     progress.add(offset.min(total));
     progress.set_total(total);
     if offset >= total {
+        progress.log().info(format!(
+            "{} already has all {}: nothing to download",
+            dest.display(),
+            glib::format_size(total)
+        ));
         return Ok(());
     }
+    progress.log().info(format!(
+        "Appending the missing {} to {}, which has {}",
+        glib::format_size(total - offset),
+        dest.display(),
+        glib::format_size(offset)
+    ));
 
     let output = client
         .get_object()
@@ -441,7 +555,9 @@ async fn download_rest(
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
         progress.add(chunk.len() as u64);
     }
-    file.flush().await.map_err(|e| e.to_string())
+    file.flush().await.map_err(|e| e.to_string())?;
+    progress.log().info(format!("Saved as {}", dest.display()));
+    Ok(())
 }
 
 /// Server-side encryption for uploaded objects.
@@ -588,6 +704,15 @@ pub async fn upload(
     let size = metadata.len();
     let modified = metadata.modified().ok();
     let part_size = PART_SIZE.max(size.div_ceil(MAX_PARTS));
+    let log = progress.log().clone();
+    log.info(format!(
+        "Uploading {} ({}) to s3://{bucket}/{key}",
+        path.display(),
+        glib::format_size(size)
+    ));
+    if let Some(described) = options.describe() {
+        log.info(format!("Options: {described}"));
+    }
 
     let resumed = match partial.take() {
         Some(Leftover::Upload {
@@ -608,8 +733,19 @@ pub async fn upload(
                 None
             };
             match parts {
-                Some(parts) => Some((upload_id, parts)),
+                Some(parts) => {
+                    log.info(format!(
+                        "Resuming multipart upload {upload_id}: {} of {} parts already sent",
+                        parts.len(),
+                        size.div_ceil(part_size)
+                    ));
+                    Some((upload_id, parts))
+                }
                 None => {
+                    log.info(format!(
+                        "The file or the unfinished upload changed: aborting upload \
+                         {upload_id} and starting over"
+                    ));
                     abort_upload(&client, &old_bucket, &old_key, &upload_id).await;
                     None
                 }
@@ -623,6 +759,7 @@ pub async fn upload(
     };
 
     if size <= PART_SIZE {
+        log.info("Sending it in a single request");
         progress.set_total(size);
         let body = ByteStream::from_path(&path)
             .await
@@ -635,6 +772,7 @@ pub async fn upload(
             .await
             .map_err(describe)?;
         progress.add(size);
+        log.info("Uploaded");
         return Ok(());
     }
 
@@ -651,9 +789,15 @@ pub async fn upload(
                 .upload_id()
                 .ok_or("The server did not start the upload")?
                 .to_string();
+            log.info(format!(
+                "Started multipart upload {upload_id}: {} parts of {}",
+                size.div_ceil(part_size),
+                glib::format_size(part_size)
+            ));
             (upload_id, Vec::new())
         }
     };
+    let part_count = size.div_ceil(part_size);
     let sent = (parts.len() as u64 * part_size).min(size);
     progress.add(sent);
     progress.set_total(size);
@@ -694,6 +838,10 @@ pub async fn upload(
                     .build(),
             );
             progress.add(length);
+            log.info(format!(
+                "Sent part {number} of {part_count} ({})",
+                glib::format_size(length)
+            ));
         }
         client
             .complete_multipart_upload()
@@ -708,11 +856,15 @@ pub async fn upload(
             .send()
             .await
             .map_err(describe)?;
+        log.info("Completed the multipart upload");
         Ok(())
     }
     .await;
 
     if result.is_err() {
+        log.info(format!(
+            "Kept multipart upload {upload_id} with the parts sent, for a retry to resume"
+        ));
         partial.set(Leftover::Upload {
             bucket,
             key,
@@ -859,6 +1011,11 @@ pub async fn rename_keys(
     progress: Progress,
 ) -> Result<(), String> {
     progress.set_total(pairs.len() as u64);
+    let log = progress.log().clone();
+    log.info(format!(
+        "Renaming {} object(s) in s3://{bucket}",
+        pairs.len()
+    ));
     for (from, to) in &pairs {
         progress.check()?;
         client
@@ -870,9 +1027,10 @@ pub async fn rename_keys(
             .await
             .map_err(describe)?;
         progress.add(1);
+        log.info(format!("Copied {from} to {to}"));
     }
     let old = pairs.into_iter().map(|(from, _)| from).collect();
-    delete_keys(client, bucket, old, Progress::default()).await
+    delete_keys(client, bucket, old, Progress::with_log(log)).await
 }
 
 /// Deletes the given keys, up to 1000 per request. Progress counts keys.
@@ -883,6 +1041,11 @@ pub async fn delete_keys(
     progress: Progress,
 ) -> Result<(), String> {
     progress.set_total(keys.len() as u64);
+    let log = progress.log().clone();
+    log.info(format!(
+        "Deleting {} object(s) from s3://{bucket}",
+        keys.len()
+    ));
 
     // A single object goes through DeleteObject, which every S3-compatible
     // service supports.
@@ -895,6 +1058,7 @@ pub async fn delete_keys(
             .await
             .map_err(describe)?;
         progress.add(1);
+        log.info(format!("Deleted {key}"));
         return Ok(());
     }
 
@@ -917,6 +1081,7 @@ pub async fn delete_keys(
             .send()
             .await
             .map_err(describe)?;
+        log_deleted(&log, chunk.iter().map(|key| (key.as_str(), None)), &output);
         if let Some(error) = output.errors().first() {
             let failed = output.errors().len();
             return Err(format!(
@@ -928,6 +1093,34 @@ pub async fn delete_keys(
         progress.add(chunk.len() as u64);
     }
     Ok(())
+}
+
+/// Logs each object of a DeleteObjects request as deleted or not. Quiet
+/// requests only report errors, so the rest were deleted.
+fn log_deleted<'a>(
+    log: &Log,
+    requested: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    output: &aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput,
+) {
+    let failed = |key: &str, version: Option<&str>| {
+        output
+            .errors()
+            .iter()
+            .find(|e| e.key() == Some(key) && (version.is_none() || e.version_id() == version))
+    };
+    for (key, version) in requested {
+        let what = match version {
+            Some(version) => format!("{key} (version {version})"),
+            None => key.to_string(),
+        };
+        match failed(key, version) {
+            Some(error) => log.error(format!(
+                "Could not delete {what}: {}",
+                error.message().or(error.code()).unwrap_or("unknown error")
+            )),
+            None => log.info(format!("Deleted {what}")),
+        }
+    }
 }
 
 /// Whether a bucket holds any object at all.
@@ -979,7 +1172,7 @@ async fn list_versions(client: &Client, bucket: &str) -> Result<Vec<(String, Str
 
 /// Aborts the bucket's unfinished multipart uploads, as far as the server
 /// allows: some keep a bucket from being deleted.
-async fn abort_all_uploads(client: &Client, bucket: &str) {
+async fn abort_all_uploads(client: &Client, bucket: &str, log: &Log) {
     let (mut key_marker, mut upload_marker) = (None, None);
     loop {
         let Ok(page) = client
@@ -995,6 +1188,7 @@ async fn abort_all_uploads(client: &Client, bucket: &str) {
         for upload in page.uploads() {
             if let (Some(key), Some(id)) = (upload.key(), upload.upload_id()) {
                 abort_upload(client, bucket, key, id).await;
+                log.info(format!("Aborted the unfinished upload of {key}"));
             }
         }
         key_marker = page.next_key_marker().map(str::to_string);
@@ -1014,17 +1208,28 @@ pub async fn delete_bucket(
 ) -> Result<(), String> {
     // Not every S3-compatible service lists versions; those that do not
     // have no versions to delete either.
+    let log = progress.log().clone();
+    log.info(format!("Listing the object versions in s3://{bucket}"));
     let objects: Vec<(String, Option<String>)> = match list_versions(&client, &bucket).await {
         Ok(versions) => versions
             .into_iter()
             .map(|(key, id)| (key, Some(id)))
             .collect(),
-        Err(_) => list_objects(&client, &bucket, "")
-            .await?
-            .into_iter()
-            .map(|o| (o.key, None))
-            .collect(),
+        Err(error) => {
+            log.info(format!(
+                "Could not list versions ({error}): listing the objects instead"
+            ));
+            list_objects(&client, &bucket, "")
+                .await?
+                .into_iter()
+                .map(|o| (o.key, None))
+                .collect()
+        }
     };
+    log.info(match objects.len() {
+        0 => "The bucket is empty".to_string(),
+        n => format!("Emptying the bucket: {n} object(s) and version(s) to delete"),
+    });
     progress.set_total(objects.len() as u64 + 1);
 
     for chunk in objects.chunks(1000) {
@@ -1051,6 +1256,8 @@ pub async fn delete_bucket(
             .send()
             .await
             .map_err(describe)?;
+        let requested = chunk.iter().map(|(key, v)| (key.as_str(), v.as_deref()));
+        log_deleted(&log, requested, &output);
         if let Some(error) = output.errors().first() {
             let failed = output.errors().len();
             return Err(format!(
@@ -1063,7 +1270,7 @@ pub async fn delete_bucket(
     }
 
     progress.check()?;
-    abort_all_uploads(&client, &bucket).await;
+    abort_all_uploads(&client, &bucket, &log).await;
     client
         .delete_bucket()
         .bucket(&bucket)
@@ -1071,6 +1278,7 @@ pub async fn delete_bucket(
         .await
         .map_err(describe)?;
     progress.add(1);
+    log.info(format!("Deleted the bucket {bucket}"));
     Ok(())
 }
 
@@ -1087,6 +1295,30 @@ pub async fn delete_bucket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_returns_new_lines_and_drops_old_ones() {
+        let log = Log::default();
+        log.info("one");
+        log.error("two");
+        let (first, lines) = log.since(0);
+        assert_eq!(first, 0);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].level == LogLevel::Error);
+        assert!(log.since(2).1.is_empty());
+
+        for n in 0..LOG_LIMIT {
+            log.info(format!("line {n}"));
+        }
+        // Two lines over the limit: the first two went.
+        let (first, lines) = log.since(0);
+        assert_eq!(first, 2);
+        assert_eq!(lines.len(), LOG_LIMIT);
+        assert_eq!(lines[0].text, "line 0");
+        let (first, lines) = log.since(LOG_LIMIT as u64 + 1);
+        assert_eq!(first, LOG_LIMIT as u64 + 1);
+        assert_eq!(lines[0].text, format!("line {}", LOG_LIMIT - 1));
+    }
 
     fn test_connection() -> Connection {
         let var = |name: &str| std::env::var(name).ok();
