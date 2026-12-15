@@ -23,17 +23,20 @@ it to the folder open on the other side.
   Cloudflare R2, …) and an optional fixed bucket. A connections manager adds,
   edits and removes them.
 - **Transfers** of files and whole folders through a queue with progress,
-  cancel and retry. Large files use multipart uploads.
+  cancel and retry. Large files use multipart uploads. Each operation has a
+  details window with its status, timings and a step-by-step log.
 - **Files that already exist** are listed before transferring, each with its own
   choice: replace, skip, or resume a partial download.
 - **Upload with options**: ACL, storage class, encryption (SSE-S3 or SSE-KMS),
   Content-Type, Cache-Control, Content-Disposition, metadata and tags.
 - **File management** on both sides: new folder, rename, delete (local files go
-  to the trash) and open local files.
+  to the trash) and open local files. Buckets can be deleted too, emptied first,
+  older versions included.
 - **Columns** for size, date, type, permissions, owner, storage class and ETag,
   sortable and shown or hidden from the column header menu.
 - **Keyboard friendly**: type to filter, multiple selection, an editable
-  location with recent places, and Tab to switch panes.
+  location with recent places, back and parent shortcuts, and Tab to switch
+  panes.
 
 | Files that already exist | Upload with options |
 | --- | --- |
@@ -57,10 +60,13 @@ Connections are saved in `~/.config/cubeta/connections.json` (mode 0600).
 | Ctrl+Shift+U | Upload with options |
 | Ctrl+Shift+N | New folder |
 | F2 | Rename |
-| Delete | Delete (remote) or move to trash (local) |
+| Delete | Delete (remote, buckets included) or move to trash (local) |
+| Alt+Left | Go back |
+| Alt+Up | Go to the parent folder (or the bucket list) |
 | Ctrl+L | Edit the location |
 | Ctrl+A | Select all |
 | Tab | Switch between the panes |
+| Double-click a queue item | Show its details and log |
 | Type | Filter the list |
 | Ctrl+H | Show hidden files |
 | F5 / Ctrl+R | Reload both panes |
